@@ -469,10 +469,10 @@ bool visible(int i) {
     if (i == I_FGEN) return false;  // (frame generation: for later - ini frame_gen)
     // (Relight's: the AO and GI strengths, the samples, its filters, the albedo's and the local exposure's strengths,
     // the AO's fade, the AO tests, the curves editor; the rest ini keys)
-    if (i == I_RAO || i == I_RGI || i == I_RSAMPLES || i == I_THALF || i == I_TUNI) return g_m.relight;  // (the local exposure, the AO's fade: ini keys)
+    if (i == I_RAO || i == I_RGI || i == I_RSAMPLES || i == I_THALF) return g_m.relight;  // (the local exposure, the AO's fade: ini keys)
     if (i == I_CKGI || i == I_CKFUSE) return false;  // (the checkerboard's: ini keys)
     if (i == I_FULL2) return false;
-    if (i == I_TCACAO || i == I_XATROUS) return g_m.relight && !g_m.unified;  // (the separate filters: without the unified one)
+    if (i == I_TUNI || i == I_TCACAO || i == I_XATROUS) return false;  // (the filters: ini keys ao_unified, ao_cacao, ao_atrous)
     if (i == I_RCURVE) return kCurvesEditor && g_m.relight;
     if (i >= I_RAO && i <= I_RLEXP) return false;  // (Relight's other settings: ini keys)
     return true;
@@ -850,11 +850,6 @@ float build(Ui &u, const DittoSettings &s, float W, float H) {
         {
             static const char *const kRes[3] = {"Full", "Half", "Checkerboard"};
             choice_row(I_THALF, "Resolution", kRes[!s.aoHalf ? 0 : s.aoResMode == 2 && g_stats.backend == 0 ? 2 : 1]);
-        }
-        toggle_row(I_TUNI, "Unified filter", s.aoUnified);
-        if (!s.aoUnified) {
-            toggle_row(I_TCACAO, "CACAO blur", s.aoCacao);
-            toggle_row(I_XATROUS, "GI a-trous filter", s.aoAtrous);
         }
     }
     if (s.relight && kCurvesEditor) {

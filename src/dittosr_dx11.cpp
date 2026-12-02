@@ -20,7 +20,7 @@
 
 namespace {
 
-constexpr UINT kSrvs = 11, kUavs = 5;      // (t8 - t10, u3, u4: the 1x upscale's motion pass)
+constexpr UINT kSrvs = 11, kUavs = 5;      // (t8, t9, u3: the 1x upscale's motion pass; t10, u4: the temporal clip box)
 constexpr UINT kUpGX = 16, kUpGY = 8;      // (the upscale's group: upscale.hlsl GX, GY)
 constexpr UINT kCbSize = (sizeof(DittoConstants) + 15) & ~15u;
 
@@ -141,7 +141,7 @@ void DittoSR11::dropTex(Tex &t) {
 }
 
 void DittoSR11::releaseTextures() {
-    for (Tex *t : {&mda_[0], &mda_[1], &hist_[0], &hist_[1], &aux_[0], &aux_[1], &stab_[0], &stab_[1], &env_[0], &env_[1], &change1_, &expo_[0], &expo_[1]})
+    for (Tex *t : {&mda_[0], &mda_[1], &hist_[0], &hist_[1], &aux_[0], &aux_[1], &stab_[0], &stab_[1], &mom_[0], &mom_[1], &change1_, &expo_[0], &expo_[1]})
         dropTex(*t);
     texValid_ = false;
 }
@@ -154,8 +154,8 @@ bool DittoSR11::ensureTextures(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t o
     bool ok = makeTex(mda_[0], rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT) && makeTex(mda_[1], rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
               makeTex(hist_[0], ow, oh, hf) && makeTex(hist_[1], ow, oh, hf) &&
               makeTex(aux_[0], rw, rh, DXGI_FORMAT_R8G8B8A8_UNORM) && makeTex(aux_[1], rw, rh, DXGI_FORMAT_R8G8B8A8_UNORM) &&
-              makeTex(env_[0], rw, rh, DXGI_FORMAT_R8G8_UNORM) && makeTex(env_[1], rw, rh, DXGI_FORMAT_R8G8_UNORM) &&
               makeTex(stab_[0], ow, oh, sf) && makeTex(stab_[1], ow, oh, sf) &&
+              makeTex(mom_[0], ow, oh, DXGI_FORMAT_R16G16_FLOAT) && makeTex(mom_[1], ow, oh, DXGI_FORMAT_R16G16_FLOAT) &&
               makeTex(change1_, 1, 1, DXGI_FORMAT_R16_FLOAT) && makeTex(expo_[0], 1, 1, DXGI_FORMAT_R32_FLOAT) &&
               makeTex(expo_[1], 1, 1, DXGI_FORMAT_R32_FLOAT);
     if (!ok) return releaseTextures(), false;
@@ -287,7 +287,7 @@ bool DittoSR11::dispatch(const DittoFrame11 &fr, bool forceReset) {
     cur_ ^= 1;
     Tex &mdaC = mda_[cur_], &mdaP = mda_[cur_ ^ 1], &histC = hist_[cur_], &histP = hist_[cur_ ^ 1];
     Tex &auxC = aux_[cur_], &auxP = aux_[cur_ ^ 1], &stabC = stab_[cur_], &stabP = stab_[cur_ ^ 1];
-    Tex &envC = env_[cur_], &envP = env_[cur_ ^ 1], &expoC = expo_[cur_], &expoP = expo_[cur_ ^ 1];
+    Tex &expoC = expo_[cur_], &expoP = expo_[cur_ ^ 1];
     // (the convert pass's t5: the game's exposure, or the last frame's auto exposure; the later passes read this frame's)
     ID3D11ShaderResourceView *expoIn = autoExpo ? expoP.srv : vExpo, *expo = autoExpo ? expoC.srv : vExpo;
 
@@ -301,15 +301,15 @@ bool DittoSR11::dispatch(const DittoFrame11 &fr, bool forceReset) {
     bool as = s_.antiShimmer != 0.0f;
     ID3D11ComputeShader *fm = rw == ow && rh == oh ? csUpscaleFm_[as ? 1 : 0] : nullptr;
     if (!fm) {
-        ID3D11ShaderResourceView *s[kSrvs] = {auxP.srv, mdaC.srv, vColor, mdaP.srv, envP.srv, expo};
-        ID3D11UnorderedAccessView *u[kUavs] = {auxC.uav, envC.uav};
+        ID3D11ShaderResourceView *s[kSrvs] = {auxP.srv, mdaC.srv, vColor, mdaP.srv, nullptr, expo};
+        ID3D11UnorderedAccessView *u[kUavs] = {auxC.uav};
         run(csMotion_, s, u, (rw + 7) / 8, (rh + 7) / 8);
     }
     // upscale (output size): the history, the stability levels (and the game's output: fused or a debug view)
     {
         ID3D11ShaderResourceView *s[kSrvs] = {histP.srv, mdaC.srv, vColor, fm ? nullptr : auxC.srv, change1_.srv, expo, vReac, stabP.srv,
-                                              fm ? auxP.srv : nullptr, fm ? mdaP.srv : nullptr, fm ? envP.srv : nullptr};
-        ID3D11UnorderedAccessView *u[kUavs] = {histC.uav, vOut, stabC.uav, fm ? auxC.uav : nullptr, fm ? envC.uav : nullptr};
+                                              fm ? auxP.srv : nullptr, fm ? mdaP.srv : nullptr, mom_[cur_ ^ 1].srv};
+        ID3D11UnorderedAccessView *u[kUavs] = {histC.uav, vOut, stabC.uav, fm ? auxC.uav : nullptr, mom_[cur_].uav};
         run(fm ? fm : as ? csUpscaleAs_ : csUpscale_, s, u, (ow + kUpGX - 1) / kUpGX, (oh + kUpGY - 1) / kUpGY);
     }
     // sharpen (output size): the history into the game's output (not fused, not a debug view, not off)

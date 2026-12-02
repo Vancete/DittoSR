@@ -24,13 +24,10 @@ Texture2D<float> Reactive : register(t6);
 // (at 1x: the motion pass' inputs and outputs - its checks done here, one render pixel this output pixel)
 Texture2D<float4> PrevMotion : register(t8);
 Texture2D<float4> PrevMda : register(t9);
-Texture2D<float2> PrevEnv : register(t10);
 RWTexture2D<float4> AuxOut : register(u3);
-RWTexture2D<float2> EnvOut : register(u4);
 #define MC_MDA MotionDepthClip
 #define MC_PREVMDA PrevMda
 #define MC_PREVMOTION PrevMotion
-#define MC_PREVENV PrevEnv
 #include "motion_core.hlsli"
 #endif
 VKFMT(HISTFMT) RWTexture2D<float4> History : register(u0);
@@ -40,6 +37,31 @@ Texture2D<float2> PrevStab : register(t7);  // (x the stability level, y the ant
 Texture2D<float> PrevStab : register(t7);
 #endif
 VKFMT(OUTFMT) RWTexture2D<float4> Output : register(u1);
+// (the temporal clip box: the luma's moments over the frames - the last frame's and this one's (RG16F): x its mean, y
+// its square's. D3D12 and D3D11 at t10 / u4 (the 1x upscale's - the luma envelope's once), Vulkan at t8 / u3)
+#define UP_MOM 1
+#if DITTO_VK
+Texture2D<float2> PrevMom : register(t8);
+VKFMT("rg16f") RWTexture2D<float2> MomOut : register(u3);
+#else
+Texture2D<float2> PrevMom : register(t10);
+RWTexture2D<float2> MomOut : register(u4);
+#endif
+bool upOn(uint b) { return ((uint)upBits & b) != 0u; }
+// (the linear blend's: the encoded colour - Reinhard by the brightest channel, then ^ encodePower - in linear light and
+// back, the exposure cancelling out; upBits 8, Reinhard's: the power alone undone - a square and a square root, the HDR
+// peaks still bounded by Reinhard: no flashes from one bright sample)
+float3 toLin(float3 t) {
+    t = saturate(t);
+    t = encodePower == 0.5 ? t * t : pow(t, 1.0 / encodePower);
+    if (hdr > 0.5 && !upOn(8u)) t = t / max(1.0 - max(t.r, max(t.g, t.b)), 1.0 / 4096.0);
+    return t;
+}
+float3 fromLin(float3 c) {
+    c = max(c, 0.0);
+    if (hdr > 0.5 && !upOn(8u)) c = c / (1.0 + max(c.r, max(c.g, c.b)));
+    return encodePower == 0.5 ? sqrt(c) : pow(c, encodePower);
+}
 #if ANTI_SHIMMER
 VKFMT("rg8") RWTexture2D<float2> StabOut : register(u2);
 #else
@@ -180,14 +202,23 @@ void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, uint li : SV_G
         if (i != 4) { hf3 dc = cc[i] - cc[4]; m1h += dc; m2h += dc * dc; }
     }
     hf lmnh = ymn.x, lmxh = ymx.x;
+    // (upBits 128, the thin-feature lock (on by default): a line one sample thin - the centre above or below both its
+    // neighbours on an axis or a diagonal, by a real step and against the 3 x 3's range. Found here, while the 3 x 3 is
+    // in registers - one float kept for the clip and the blend below, not the 9 samples until then)
+    float lockF = 0.0;
+    [branch] if (upOn(128u) && mlen < 1.0) {  // (at rest alone - the motion's known here, the stability later)
+        hf lc0 = cc[4].x;
+        hf4 la = hf4(cc[3].x, cc[1].x, cc[0].x, cc[2].x), lb = hf4(cc[5].x, cc[7].x, cc[8].x, cc[6].x);
+        hf4 rg = max(min(lc0 - la, lc0 - lb), min(la - lc0, lb - lc0));
+        float ridge = (float)max(max(rg.x, rg.y), max(rg.z, rg.w));
+        lockF = saturate(ridge / max((float)(lmxh - lmnh), 0.02) * 2.0) * saturate(ridge * 25.0);
+    }
 #if FUSED_MOTION
     // (1x: the motion pass' checks here - the 3x3 the tile's around this pixel (b0 = id), its luma the YCoCg's Y; written
     // for the next frame's, every pixel, before any return)
     float4 axF;
-    float2 envF;
-    motionCore(uv, mda4, (float)cc[4].x, (float)lmnh, (float)lmxh, axF, envF);
+    motionCore(uv, mda4, (float)cc[4].x, (float)lmnh, (float)lmxh, axF);
     AuxOut[id] = axF;
-    EnvOut[id] = envF;
 #endif
     float gx = (float)((cc[2].x + (hf)2.0 * cc[5].x + cc[8].x) - (cc[0].x + (hf)2.0 * cc[3].x + cc[6].x));
     float gy = (float)((cc[6].x + (hf)2.0 * cc[7].x + cc[8].x) - (cc[0].x + (hf)2.0 * cc[1].x + cc[2].x));
@@ -218,6 +249,16 @@ void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, uint li : SV_G
         float4 w4 = exp2(kn * (r2 - ke * dt4 * dt4));
         sg = c00 * (hf)w4.x + c10 * (hf)w4.y + c01 * (hf)w4.z + c11 * (hf)w4.w;
         wg = w4.x + w4.y + w4.z + w4.w;
+        // (upBits 2, the linear blend: the 4 samples averaged in linear light - a highlight smaller than a pixel keeps
+        // its share of the light; averaged encoded (Reinhard, square root) it all but vanished)
+        // (glints: the same where one of the 4 is bright (encoded luma above 0.7 - about 1 in linear light): a spark
+        // smaller than a pixel keeps its light, the rest of the image as it was - and its cost there alone. Harness, 1x:
+        // the glints 31.85 -> 34.72 dB, the wires against the sky +1.5 dB)
+        bool lin4 = (upOn(2u) && !upOn(16u)) || max(max((float)c00.x, (float)c10.x), max((float)c01.x, (float)c11.x)) > 0.7;
+        [branch] if (lin4) {  // (16: the blend alone)
+            float3 lsum = toLin(rgb((float3)c00)) * w4.x + toLin(rgb((float3)c10)) * w4.y + toLin(rgb((float3)c01)) * w4.z + toLin(rgb((float3)c11)) * w4.w;
+            sg = (hf3)(ycc(fromLin(lsum / max(wg, 1e-6))) * max(wg, 1e-6));
+        }
     }
     float3 cg = (float3)sg / max(wg, 1e-6);
     float cf = saturate(wg);
@@ -228,6 +269,9 @@ void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, uint li : SV_G
     bool off = any(puv < 0.0) || any(puv > 1.0);
     if (reset > 0.5 || off) {  // (no history: the disocclusion's fill, else the smooth estimate)
         float3 fill;
+#if UP_MOM
+        MomOut[id] = float2(cs2.x, cs2.x * cs2.x);
+#endif
         put(id, rgb(inTile && spatial(q, t0, tw, fill) ? fill : cs2), float2(0.0, 0.5), e);
         return;
     }
@@ -260,9 +304,36 @@ void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, uint li : SV_G
     float rest = gammaRest > 0.0 ? gammaRest : 1.5;
     float gam = lerp(rest, motionGamma, saturate(mlen * 0.25)) * (1.0 - 0.5 * dz);
     gam *= 1.0 - 0.6 * rj;
-    // (stable and at rest, a wider box - the jittered samples' own spread no longer cuts the history)
-    gam *= 1.0 + 0.35 * sp * (1.0 - saturate(mlen));
+    // (the thin-feature lock, at rest and stable: the line's box twice as wide and less of each new frame - the jittered
+    // samples that miss it no longer clip and pull it away in turn - FSR's locks)
     // (moving: the box mean +- gamma sigma within the samples' own range - min / max, as far as the pixel moves)
+#if UP_MOM
+    // (the temporal clip box: at rest and stable, the box's luma about its mean over the frames and as wide as the
+    // frames' spread at least - each frame's jittered 3 x 3 no longer moves the box, the history's thin detail no longer
+    // clipped in turn; the running mean 0.1 of each frame then, the frame alone where moving or cut. Harness, still
+    // grass: 3x 33.40 -> 34.84 dB, its shimmer 1.56 -> 1.28; 1x 39.32 -> 39.56 dB, 1.74 -> 1.59)
+    // (the last moments read only at rest and stable - where the box uses them)
+    float2 pm = 0.0;
+    [branch] if (upOn(1u) && sp > 0.0 && mlen < 1.0) pm = PrevMom.SampleLevel(linearClamp, puv, 0.0);
+    // (the particles' response - a texture swapped under the pixel, a flipbook fire or smoke at its own rate: the 3 x 3's
+    // mean against the history's low frequencies (hl, ~3 pixels), by the samples' spread - with the jitter alone both
+    // low-passed, they agree; a new texture moves them apart. There the box narrows toward 1 sigma - no lock, no temporal
+    // box - and the old texture is clipped, not blended in. The threshold up x 3 by 2x: below the render's sampling the
+    // 3 x 3's mean wobbles with the jitter itself. Harness, the fire at rest, 1x: 39.1 -> 43.5 dB, FSR 45.5; the
+    // still grass's shimmer 1.16 -> 1.47 - at x 2 (0.5); x 1.2 (0.3) now, softer: the fire 42.5 dB, the grass 1.32)
+    float chg = saturate((abs(m1.x - hl.x) / (sig.x + 0.03) - 0.5 * (1.0 + 2.0 * saturate(ratio - 1.5))) * 1.2);
+    float lockK = lockF * sp * (1.0 - saturate(mlen)) * (1.0 - chg);
+    gam *= 1.0 + lockK;
+    gam = lerp(gam, min(gam, 1.0), chg);
+    float tmY = m1.x, tm2 = m1.x * m1.x + sig.x * sig.x;
+    {
+        float rf = sp * (1.0 - saturate(mlen)) * (pm.y > 0.0 ? 1.0 : 0.0) * (upOn(1u) ? 1.0 : 0.0) * (1.0 - chg);  // (upBits 1 off: the frame's box alone)
+        float wM = lerp(1.0, 0.1, rf);
+        tmY = lerp(pm.x, tmY, wM), tm2 = lerp(pm.y, tm2, wM);
+        float tsg = sqrt(max(tm2 - tmY * tmY, 0.0));
+        m1.x = lerp(m1.x, tmY, rf), sig.x = lerp(sig.x, max(sig.x, tsg), rf);
+    }
+#endif
     float3 blo = m1 - gam * sig, bhi = m1 + gam * sig;
     float mm = motionMinMax * saturate(mlen * 0.5);
     blo = lerp(blo, max(blo, (float3)ymn), mm); bhi = lerp(bhi, min(bhi, (float3)ymx), mm);
@@ -319,6 +390,14 @@ void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, uint li : SV_G
     float un = lerp(up, sIn, 0.5 * landw);
     a *= 1.0 - antiShimmer * (1.0 - abs(un)) * sp * saturate(2.0 - 2.0 * t);
 #endif
+    a *= 1.0 - 0.6 * lockK;  // (the thin-feature lock: less of each new frame)
+    // (depth_stab, an experiment: far content - many features a pixel, aliasing as the jitter samples it - at rest or
+    // slow (off by 2 output pixels a frame: a turn moves it as much as near content) and stable, less of each new
+    // frame; the reactions below still take over where something changed)
+    [branch] if (depthStab > 0.0) {
+        float far = saturate((farNear - mda4.w) / max(0.5 * farNear, 1e-8)) * (1.0 - saturate(mlen * 0.5)) * sp;
+        a *= 1.0 - 0.6 * depthStab * far;
+    }
     a = lerp(a, 0.6, dz);
     // the reaction: the history outside the samples' range by t - something changed - the new frame by it
     // (with much of the image changed the reaction goes further: the new frame up to 0.95)
@@ -328,7 +407,7 @@ void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, uint li : SV_G
     // (the game's reactive mask: particles, transparencies without motion of their own - more of the new frame)
     // (none from the game: the motion pass's derived one - the luma changed beyond what the jitter explains)
     float rv = 0.0;
-    if (hasReactive > 0.5) rv = max(saturate(Reactive.SampleLevel(linearClamp, uv, 0.0) * reactiveScale), ax.z);  // (ax.z: the envelope's alone then)
+    if (hasReactive > 0.5) rv = max(saturate(Reactive.SampleLevel(linearClamp, uv, 0.0) * reactiveScale), ax.z);  // (ax.z: the derived one)
     else rv = ax.z;
     a = max(a, rv);
     // (the stability for the next frame: 0 where the history was cut, else one step up. Above 2x at rest, a step only
@@ -337,10 +416,13 @@ void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, uint li : SV_G
     // after a cut converges)
     bool cut = t > 1.25 || rj > 0.5 || dz > 0.5 || gch > 0.5 || rv > 0.5;
     float3 res = rgb(lerp(hy, cur, saturate(a)));
+    // (upBits 2: the blend in linear light - the box, the clip and the reactions encoded as before)
+    if (upOn(2u)) res = fromLin(lerp(toLin(rgb(hy)), toLin(rgb(cur)), saturate(a)));
     // (very bright: the box, the clip and the fill are per YCoCg component - a saturated bright colour (an orange
     // light strip) at their corners came out with a channel above every sample's, near 1 encoded: decoded many times the
     // light, a flash the bloom spreads (Cyberpunk's club light bars flashed in bursts, the camera swaying). Each channel
-    // no higher than the brightest sample's brightest one - the samples read again from the tile, not kept in registers.
+    // no higher than the brightest sample's brightest one - the samples read again from the tile, not kept in registers
+    // (kept from the 3 x 3's first pass, one float more live: 4 - 6 % slower on a 2 CU Radeon iGPU).
     // It replaces 0.3.0's flash fix - the detail held within the samples' range where bright - and history_sharpen off
     // there: without them the harness' bright sky sparkled less (25.5 -> 21.2 at 2x), 0.08 ms less on a 2 CU RDNA 2)
     float rb = max(res.r, max(res.g, res.b));
@@ -350,6 +432,9 @@ void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, uint li : SV_G
         [unroll] for (int i = 0; i < 9; i++) smx = max(smx, mxc((float3)gsTile[o0 + (i / 3) * TILE + i % 3]));
         res = lerp(res, min(res, smx), smoothstep(0.8, 0.9, rb));
     }
+#if UP_MOM
+    MomOut[id] = float2(tmY, tm2);  // (the moments for the next frame)
+#endif
     bool landed = hr <= 0.0 || cf > 0.15 * hr || mlen > 1.0;
     float stab = cut ? 0.0 : min(sp + (landed ? stabStep : 0.0), 1.0);
 #if ANTI_SHIMMER

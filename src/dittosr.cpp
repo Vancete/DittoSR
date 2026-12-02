@@ -46,7 +46,7 @@
 namespace {
 
 constexpr UINT kConstants = sizeof(DittoConstants) / 4;
-constexpr UINT kSrvs = 11, kUavs = 5, kTable = kSrvs + kUavs;  // (t8 - t10, u3, u4: the 1x upscale's motion pass)
+constexpr UINT kSrvs = 11, kUavs = 5, kTable = kSrvs + kUavs;  // (t8, t9, u3: the 1x upscale's motion pass; t10, u4: the temporal clip box)
 constexpr UINT kTablesPerFrame = 5;
 constexpr UINT kFramesInRing = 256;
 constexpr UINT kUpGX = 16, kUpGY = 8;  // (the upscale's group: upscale.hlsl GX, GY)  // (descriptors are rewritten 256 frames later: long past the GPU's use)
@@ -155,6 +155,16 @@ DittoSR::~DittoSR() {
 }
 
 bool DittoSR::createPipelines() {
+    // (the vendor, for fp16 = -1 - logged first: a failure below then says on what GPU)
+    IDXGIFactory4 *fac = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac)))) {
+        IDXGIAdapter1 *ad = nullptr;
+        DXGI_ADAPTER_DESC1 desc = {};
+        if (SUCCEEDED(fac->EnumAdapterByLuid(dev_->GetAdapterLuid(), IID_PPV_ARGS(&ad)))) ad->GetDesc1(&desc), ad->Release();
+        amd_ = desc.VendorId == 0x1002;
+        ditto_log("GPU: %ls (vendor 0x%04x)\n", desc.Description, desc.VendorId);
+        fac->Release();
+    }
     D3D12_DESCRIPTOR_RANGE ranges[2] = {};
     ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, ranges[0].NumDescriptors = kSrvs;
     ranges[0].OffsetInDescriptorsFromTableStart = 0;
@@ -182,7 +192,7 @@ bool DittoSR::createPipelines() {
     }
     HRESULT hr = dev_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rootSig_));
     blob->Release();
-    if (FAILED(hr)) return ditto_log("CreateRootSignature 0x%08x\n", (unsigned)hr), false;
+    if (FAILED(hr)) return ditto_log("CreateRootSignature 0x%08x (%u root constants, %u SRVs, %u UAVs)\n", (unsigned)hr, kConstants, kSrvs, kUavs), false;
     struct { const BYTE *code; size_t size; ID3D12PipelineState **pso; const char *name; } cs[] = {
         {g_cs_convert, sizeof g_cs_convert, &psoConvert_, "convert"},
         {g_cs_motion, sizeof g_cs_motion, &psoMotion_, "motion"},
@@ -250,16 +260,6 @@ bool DittoSR::createPipelines() {
             if (FAILED(dev_->CreateComputePipelineState(&pd, IID_PPV_ARGS(fm[i].pso)))) *fm[i].pso = nullptr;
         }
     }
-    // (the vendor, for fp16 = -1)
-    IDXGIFactory4 *fac = nullptr;
-    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac)))) {
-        IDXGIAdapter1 *ad = nullptr;
-        DXGI_ADAPTER_DESC1 desc = {};
-        if (SUCCEEDED(fac->EnumAdapterByLuid(dev_->GetAdapterLuid(), IID_PPV_ARGS(&ad)))) ad->GetDesc1(&desc), ad->Release();
-        amd_ = desc.VendorId == 0x1002;
-        ditto_log("GPU: %ls (vendor 0x%04x)\n", desc.Description, desc.VendorId);
-        fac->Release();
-    }
     ditto_log("FP16 shaders: %s\n", psoUpscale16_ ? "available" : native16 ? "failed, FP32" : "no native 16-bit math on this GPU, FP32");
     // (the textures DittoSR writes as UAVs: typed stores to them are required at feature level 11_0 - a driver that
     // reports otherwise is logged, for a report from hardware we can't test on)
@@ -298,7 +298,7 @@ bool DittoSR::makeTex(Tex &t, uint32_t w, uint32_t h, DXGI_FORMAT f) {
 
 void DittoSR::releaseTextures(bool now) {
     for (Tex *t : {&mda_[0], &mda_[1], &hist_[0], &hist_[1], &aux_[0], &aux_[1], &stab_[0], &stab_[1], &change1_, &expo_[0], &expo_[1],
-                   &env_[0], &env_[1], &aoNd_, &aoRes_, &aoF_, &aoCol_, &aoH_[0], &aoH_[1], &aoHD_[0], &aoHD_[1], &aoMip_[0], &aoMip_[1], &aoMip_[2], &aoMip_[3], &aoLut_, &aoHalf_, &aoHalfF_, &aoNdHalf_, &aoHh_[0], &aoHh_[1], &aoHDh_[0], &aoHDh_[1], &aoNdP_, &aoNdHalfP_, &aoCurveLut_, &aoBlue_, &aoBlueUp_, &aoLocal_})
+                   &mom_[0], &mom_[1], &aoNd_, &aoRes_, &aoF_, &aoCol_, &aoH_[0], &aoH_[1], &aoHD_[0], &aoHD_[1], &aoMip_[0], &aoMip_[1], &aoMip_[2], &aoMip_[3], &aoLut_, &aoHalf_, &aoHalfF_, &aoNdHalf_, &aoHh_[0], &aoHh_[1], &aoHDh_[0], &aoHDh_[1], &aoNdP_, &aoNdHalfP_, &aoCurveLut_, &aoBlue_, &aoBlueUp_, &aoLocal_})
         retire(*t, now);
     aoBlueMade_ = false;
     texValid_ = false, aoLutMade_ = false;
@@ -328,8 +328,8 @@ bool DittoSR::ensureTextures(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh,
     bool ok = makeTex(mda_[0], rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT) && makeTex(mda_[1], rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
               makeTex(hist_[0], ow, oh, hf) && makeTex(hist_[1], ow, oh, hf) &&
               makeTex(aux_[0], rw, rh, DXGI_FORMAT_R8G8B8A8_UNORM) && makeTex(aux_[1], rw, rh, DXGI_FORMAT_R8G8B8A8_UNORM) &&
-              makeTex(env_[0], rw, rh, DXGI_FORMAT_R8G8_UNORM) && makeTex(env_[1], rw, rh, DXGI_FORMAT_R8G8_UNORM) &&
               makeTex(stab_[0], ow, oh, sf) && makeTex(stab_[1], ow, oh, sf) &&
+              makeTex(mom_[0], ow, oh, DXGI_FORMAT_R16G16_FLOAT) && makeTex(mom_[1], ow, oh, DXGI_FORMAT_R16G16_FLOAT) &&
               makeTex(change1_, 1, 1, DXGI_FORMAT_R16_FLOAT) && makeTex(expo_[0], 1, 1, DXGI_FORMAT_R32_FLOAT) &&
               makeTex(expo_[1], 1, 1, DXGI_FORMAT_R32_FLOAT);
     if (!ok) return releaseTextures(), false;
@@ -868,15 +868,12 @@ bool DittoSR::dispatch(const DittoFrame &fr, bool forceReset) {
     // the convert pass' and of the colour less - 0.2 ms at 4K)
     bool as = s_.antiShimmer != 0.0f;
     ID3D12PipelineState *fmPso = rw == ow && rh == oh ? psoUpscaleFm_[fp16 ? 1 : 0][as ? 1 : 0] : nullptr;
-    Tex &envC = env_[cur_], &envP = env_[cur_ ^ 1];  // (the luma envelope: the previous frame's, this one's)
-    transition(cl, envP, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    transition(cl, envC, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     transition(cl, auxC, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     if (!fmPso) {
-        ID3D12Resource *s[kSrvs] = {auxP.res, mdaC.res, color, mdaP.res, envP.res, expo};
-        DXGI_FORMAT f[kSrvs] = {auxP.fmt, mdaC.fmt, cfmt, mdaP.fmt, envP.fmt, exf};
-        ID3D12Resource *u[kUavs] = {auxC.res, envC.res};
-        DXGI_FORMAT uf[kUavs] = {auxC.fmt, envC.fmt};
+        ID3D12Resource *s[kSrvs] = {auxP.res, mdaC.res, color, mdaP.res, nullptr, expo};
+        DXGI_FORMAT f[kSrvs] = {auxP.fmt, mdaC.fmt, cfmt, mdaP.fmt, X, exf};
+        ID3D12Resource *u[kUavs] = {auxC.res};
+        DXGI_FORMAT uf[kUavs] = {auxC.fmt};
         run(psoMotion_, s, f, u, uf, (rw + 7) / 8, (rh + 7) / 8);
         transition(cl, auxC, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
@@ -888,10 +885,15 @@ bool DittoSR::dispatch(const DittoFrame &fr, bool forceReset) {
     {
         // (fm: t3 unused - the motion pass' own inputs t8 - t10, its outputs u3, u4)
         ID3D12Resource *s[kSrvs] = {histP.res, mdaC.res, color, fmPso ? nullptr : auxC.res, change1_.res, expo, reac, stabP.res,
-                                    fmPso ? auxP.res : nullptr, fmPso ? mdaP.res : nullptr, fmPso ? envP.res : nullptr};
-        DXGI_FORMAT f[kSrvs] = {histP.fmt, mdaC.fmt, cfmt, fmPso ? X : auxC.fmt, change1_.fmt, exf, rf, stabP.fmt, auxP.fmt, mdaP.fmt, envP.fmt};
-        ID3D12Resource *u[kUavs] = {histC.res, out, stabC.res, fmPso ? auxC.res : nullptr, fmPso ? envC.res : nullptr};
-        DXGI_FORMAT uf[kUavs] = {histC.fmt, od.Format, stabC.fmt, auxC.fmt, envC.fmt};
+                                    fmPso ? auxP.res : nullptr, fmPso ? mdaP.res : nullptr};
+        DXGI_FORMAT f[kSrvs] = {histP.fmt, mdaC.fmt, cfmt, fmPso ? X : auxC.fmt, change1_.fmt, exf, rf, stabP.fmt, auxP.fmt, mdaP.fmt};
+        ID3D12Resource *u[kUavs] = {histC.res, out, stabC.res, fmPso ? auxC.res : nullptr};
+        DXGI_FORMAT uf[kUavs] = {histC.fmt, od.Format, stabC.fmt, auxC.fmt};
+        {  // (the temporal clip box's moments: the last frame's at t10, this one's at u4)
+            Tex &mc = mom_[cur_], &mp = mom_[cur_ ^ 1];
+            transition(cl, mc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS), transition(cl, mp, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            s[10] = mp.res, f[10] = mp.fmt, u[4] = mc.res, uf[4] = mc.fmt;
+        }
         run(fmPso ? fmPso : fp16 ? (as ? psoUpscaleAs16_ : psoUpscale16_) : (as ? psoUpscaleAs_ : psoUpscale_), s, f, u, uf, (ow + kUpGX - 1) / kUpGX,
             (oh + kUpGY - 1) / kUpGY);
     }

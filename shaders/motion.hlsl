@@ -10,13 +10,10 @@ Texture2D<float4> Mda : register(t1);
 Texture2D<float4> Color : register(t2);
 Texture2D<float4> PrevMda : register(t3);
 VKFMT("rgba8") RWTexture2D<float4> Out : register(u0);
-Texture2D<float2> PrevEnv : register(t4);   // (the luma envelope where the pixel was: x its min, y its max)
-VKFMT("rg8") RWTexture2D<float2> EnvOut : register(u1);
 
 #define MC_MDA Mda
 #define MC_PREVMDA PrevMda
 #define MC_PREVMOTION PrevMotion
-#define MC_PREVENV PrevEnv
 #include "motion_core.hlsli"
 
 groupshared float gsLuma[100];  // (the group's 8 x 8 and a sample around: each encoded once, not by its 9 neighbours)
@@ -25,8 +22,8 @@ groupshared float gsLuma[100];  // (the group's 8 x 8 and a sample around: each 
 void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, uint li : SV_GroupIndex) {
     float e = encExposure();
     int2 p = int2(id), cs = int2(rs) - 1;
-    // the colour's luma here and the 3x3's spread (the reactive test and the envelope - only when one is on)
-    bool lumas = autoReactive > 0.0 || envGain > 0.0;
+    // the colour's luma here and the 3x3's spread (the reactive test - only when it is on)
+    bool lumas = autoReactive > 0.0;
     if (lumas) {
         for (int i = (int)li; i < 100; i += 64) {
             int2 q = clamp(int2(gid * 8) - 1 + int2(i % 10, i / 10), int2(0, 0), cs);
@@ -45,8 +42,6 @@ void main(uint2 id : SV_DispatchThreadID, uint2 gid : SV_GroupID, uint li : SV_G
         }
     }
     float4 ax;
-    float2 env;
-    motionCore((float2(id) + 0.5) * rsRcp, Mda.Load(int3(p, 0)), lc, lmn, lmx, ax, env);
-    EnvOut[id] = env;
+    motionCore((float2(id) + 0.5) * rsRcp, Mda.Load(int3(p, 0)), lc, lmn, lmx, ax);
     Out[id] = ax;
 }

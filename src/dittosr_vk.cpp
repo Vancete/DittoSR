@@ -55,7 +55,7 @@ constexpr uint32_t kRing = 64;          // (frames before a descriptor set, a co
 // temporal, CACAO x up to 8, upsample, compose)
 constexpr uint32_t kSetsPerFrame = 28;
 constexpr uint32_t kUbosPerFrame = 14;  // the constants; Relight's (its filter's x, y, sparse; its mips 1 - 4; x, y, sparse at half size; the a-trous passes' spacings 1, 2, 4)
-constexpr uint32_t kSampled = 8, kStorage = 4;  // (u3: the mips' pass' level 4)
+constexpr uint32_t kSampled = 9, kStorage = 4;  // (u3: the mips' pass' level 4, the upscale's moments; t8: their last frame's)
 constexpr uint32_t kBindUbo = 0, kBindSampled = 10, kBindStorage = 20, kBindSampler = 30;  // (build.bat's -fvk-*-shift)
 
 bool is_depth(VkFormat f) {
@@ -201,8 +201,8 @@ DittoSRVk::~DittoSRVk() {
     if (fn_->vkDeviceWaitIdle) fn_->vkDeviceWaitIdle(dev_);  // (the game destroys the context with the GPU idle; to be sure)
     if (ok_ || fn_->vkDestroyImage) {
         collect(true);
-        for (Img *t : {&mda_[0], &mda_[1], &hist_[0], &hist_[1], &aux_[0], &aux_[1], &stab_[0], &stab_[1], &expo_[0], &expo_[1],
-                       &env_[0], &env_[1], &change1_, &dummy_, &aoNd_, &aoRes_, &aoF_, &aoCol_, &aoH_[0], &aoH_[1], &aoHD_[0], &aoHD_[1], &aoMip_[0], &aoMip_[1], &aoMip_[2], &aoMip_[3], &aoLut_, &aoHalf_, &aoHalfF_, &aoNdHalf_, &aoHh_[0], &aoHh_[1], &aoHDh_[0], &aoHDh_[1], &aoNdP_, &aoNdHalfP_, &aoCurveLut_, &aoLocal_})
+        for (Img *t : {&mda_[0], &mda_[1], &hist_[0], &hist_[1], &aux_[0], &aux_[1], &stab_[0], &stab_[1], &mom_[0], &mom_[1], &expo_[0], &expo_[1],
+                       &change1_, &dummy_, &aoNd_, &aoRes_, &aoF_, &aoCol_, &aoH_[0], &aoH_[1], &aoHD_[0], &aoHD_[1], &aoMip_[0], &aoMip_[1], &aoMip_[2], &aoMip_[3], &aoLut_, &aoHalf_, &aoHalfF_, &aoNdHalf_, &aoHh_[0], &aoHh_[1], &aoHDh_[0], &aoHDh_[1], &aoNdP_, &aoNdHalfP_, &aoCurveLut_, &aoLocal_})
             dropImage(*t);
         collect(true);
         std::vector<VkPipeline> ps = {psoConvert_, psoMotion_, psoAoPrep_, psoAoFilter_, psoAoTemporal_, psoAoComp_, psoAoMain16_, psoAoLut_, psoAoCacao_, psoAoMipAll_, psoAoCacao2_, psoAoCurve_, psoAoAtrous_, psoAoLocal_};
@@ -390,15 +390,15 @@ bool DittoSRVk::ensureTextures(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t o
     *made = false;
     if (texValid_ && mda_[0].w == rw && mda_[0].h == rh && hist_[0].w == ow && hist_[0].h == oh && hist_[0].format == histFmt) return true;
     *made = true;
-    for (Img *t : {&mda_[0], &mda_[1], &hist_[0], &hist_[1], &aux_[0], &aux_[1], &stab_[0], &stab_[1], &expo_[0], &expo_[1], &env_[0], &env_[1],
+    for (Img *t : {&mda_[0], &mda_[1], &hist_[0], &hist_[1], &aux_[0], &aux_[1], &stab_[0], &stab_[1], &mom_[0], &mom_[1], &expo_[0], &expo_[1],
                    &change1_})
         dropImage(*t);
     const VkFormat F16 = VK_FORMAT_R16G16B16A16_SFLOAT, S = VK_FORMAT_R8G8_UNORM, R32 = VK_FORMAT_R32_SFLOAT;
     texValid_ = makeImage(mda_[0], rw, rh, F16) && makeImage(mda_[1], rw, rh, F16) && makeImage(hist_[0], ow, oh, histFmt) &&
                 makeImage(hist_[1], ow, oh, histFmt) && makeImage(aux_[0], rw, rh, VK_FORMAT_R8G8B8A8_UNORM) &&
                 makeImage(aux_[1], rw, rh, VK_FORMAT_R8G8B8A8_UNORM) && makeImage(stab_[0], ow, oh, S) && makeImage(stab_[1], ow, oh, S) &&
-                makeImage(expo_[0], 1, 1, R32) && makeImage(expo_[1], 1, 1, R32) && makeImage(change1_, 1, 1, R32) &&
-                makeImage(env_[0], rw, rh, S) && makeImage(env_[1], rw, rh, S);  // (the luma envelope: motion.hlsl)
+                makeImage(mom_[0], ow, oh, VK_FORMAT_R16G16_SFLOAT) && makeImage(mom_[1], ow, oh, VK_FORMAT_R16G16_SFLOAT) &&
+                makeImage(expo_[0], 1, 1, R32) && makeImage(expo_[1], 1, 1, R32) && makeImage(change1_, 1, 1, R32);
     if (texValid_)
         ditto_log("textures: render %ux%u, output %ux%u, history %s, stability R8G8 (Vulkan)\n", rw, rh, ow, oh,
                   histFmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? "RGB10A2" : "RGBA16F");
@@ -515,8 +515,8 @@ bool DittoSRVk::dispatch(const DittoFrameVk &fr, bool forceReset) {
     // (the local exposure's area luma, as D3D12's: level 3's size, with the mips - made when first needed)
     bool lexp = mips && s_.fxLocalExp > 0.0f && psoAoLocal_ &&
                 (aoLocal_.image || makeImage(aoLocal_, (rw + 7) >> 3, (rh + 7) >> 3, VK_FORMAT_R32G32_SFLOAT));
-    Img *internal[] = {&mda_[0], &mda_[1], &hist_[0], &hist_[1], &aux_[0], &aux_[1], &stab_[0], &stab_[1], &expo_[0], &expo_[1],
-                       &env_[0], &env_[1], &change1_, &dummy_, &aoNd_, &aoRes_, &aoF_, &aoCol_, &aoH_[0], &aoH_[1], &aoHD_[0], &aoHD_[1],
+    Img *internal[] = {&mda_[0], &mda_[1], &hist_[0], &hist_[1], &aux_[0], &aux_[1], &stab_[0], &stab_[1], &mom_[0], &mom_[1], &expo_[0], &expo_[1],
+                       &change1_, &dummy_, &aoNd_, &aoRes_, &aoF_, &aoCol_, &aoH_[0], &aoH_[1], &aoHD_[0], &aoHD_[1],
                        &aoMip_[0], &aoMip_[1], &aoMip_[2], &aoMip_[3], &aoLut_, &aoHalf_, &aoHalfF_, &aoNdHalf_, &aoHh_[0], &aoHh_[1], &aoHDh_[0], &aoHDh_[1], &aoNdP_, &aoNdHalfP_, &aoCurveLut_, &aoLocal_};
     auto barrier = [&](bool in) {
         VkImageMemoryBarrier ib[6 + sizeof internal / sizeof internal[0]] = {};
@@ -813,20 +813,21 @@ bool DittoSRVk::dispatch(const DittoFrameVk &fr, bool forceReset) {
         run(psoConvert_, s, l, u, u0, (rw + 7) / 8, (rh + 7) / 8 + 1);
     }
     compute_barrier();
-    // motion (render size): t0 previous aux, t1 mda, t2 colour, t3 previous mda, t4 previous envelope -> u0 aux, u1 envelope
+    // motion (render size): t0 previous aux, t1 mda, t2 colour, t3 previous mda -> u0 aux
     {
-        VkImageView s[kSampled] = {auxP.view, mdaC.view, vC, mdaP.view, env_[cur_ ^ 1].view, e, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        VkImageView s[kSampled] = {auxP.view, mdaC.view, vC, mdaP.view, VK_NULL_HANDLE, e, VK_NULL_HANDLE, VK_NULL_HANDLE};
         VkImageLayout l[kSampled] = {G, G, lC, G, G, lE, G, G};
-        VkImageView u[kStorage] = {auxC.view, env_[cur_].view, VK_NULL_HANDLE};
+        VkImageView u[kStorage] = {auxC.view, VK_NULL_HANDLE, VK_NULL_HANDLE};
         run(psoMotion_, s, l, u, u0, (rw + 7) / 8, (rh + 7) / 8);
     }
     compute_barrier();
     // upscale (output size): t0 previous history, t1 mda, t2 colour, t3 aux, t4 change, t6 reactive, t7 previous
     // stability -> u0 history, u1 the game's output (fused, or a debug view), u2 stability
     {
-        VkImageView s[kSampled] = {histP.view, mdaC.view, vC, auxC.view, change1_.view, e, vReac, stabP.view};
-        VkImageLayout l[kSampled] = {G, G, lC, G, G, lE, lReac, G};
-        VkImageView u[kStorage] = {histC.view, vOut, stabC.view};
+        // (... t8 the temporal clip box's last moments -> u3 this frame's)
+        VkImageView s[kSampled] = {histP.view, mdaC.view, vC, auxC.view, change1_.view, e, vReac, stabP.view, mom_[cur_ ^ 1].view};
+        VkImageLayout l[kSampled] = {G, G, lC, G, G, lE, lReac, G, G};
+        VkImageView u[kStorage] = {histC.view, vOut, stabC.view, mom_[cur_].view};
         run(psoUpscale_[hfmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? 0 : 1][variant], s, l, u, u0, (ow + 15) / 16, (oh + 7) / 8);  // (upscale.hlsl: 16 x 8 groups)
     }
     // sharpen (output size; the game's output): t0 history, t1 mda, t7 stability -> u1 output (a debug view or fused:

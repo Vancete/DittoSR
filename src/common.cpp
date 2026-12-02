@@ -94,7 +94,13 @@ static void load_config() {
     s.autoReactive = ini_float(ini, "auto_reactive", s.autoReactive);
     s.stabStep = ini_float(ini, "stab_step", s.stabStep);
     s.antiShimmer = ini_float(ini, "anti_shimmer", s.antiShimmer);
+    s.tempBox = GetPrivateProfileIntA("dittosr", "temporal_clip_box", s.tempBox, ini) != 0;
+    s.upThinLock = GetPrivateProfileIntA("dittosr", "up_thin_lock", s.upThinLock, ini) != 0;
+    s.linBlend = GetPrivateProfileIntA("dittosr", "linear_blend", s.linBlend, ini);
+    if (s.linBlend < 0 || s.linBlend > 4) s.linBlend = 0;
     s.historySharpen = ini_float(ini, "history_sharpen", s.historySharpen);
+    s.depthStab = ini_float(ini, "depth_stab", s.depthStab);
+    s.depthStabFrom = ini_float(ini, "depth_stab_from", s.depthStabFrom);
     s.fusedSharpen = ini_float(ini, "fused_sharpen", s.fusedSharpen);
     s.sharpenMode = GetPrivateProfileIntA("dittosr", "sharpen_mode", s.sharpenMode, ini);
     if (s.sharpenMode < 0 || s.sharpenMode > 2) s.sharpenMode = 0;
@@ -141,11 +147,8 @@ static void load_config() {
             for (int i = 0; i < n; i++) s.curveX[i] = cx[i], s.curveY[i] = cy[i];
         }
     }
-    s.envTol = ini_float(ini, "env_tol", s.envTol), s.envDecay = ini_float(ini, "env_decay", s.envDecay);
-    s.envGain = ini_float(ini, "env_gain", s.envGain), s.envRest = ini_float(ini, "env_rest", s.envRest);
     s.rampLo = ini_float(ini, "ramp_lo", s.rampLo), s.rampHi = ini_float(ini, "ramp_hi", s.rampHi);
-    s.envCap = ini_float(ini, "env_cap", s.envCap);
-    s.envRel = ini_float(ini, "env_rel", s.envRel), s.alphaSlow = ini_float(ini, "alpha_slow", s.alphaSlow);
+    s.alphaSlow = ini_float(ini, "alpha_slow", s.alphaSlow);
     // (the upscale ratios the FidelityFX API answers a game's quality modes with: 0 FSR 3.1's)
     c.ratio[0] = ini_float(ini, "ratio_quality", 0.0f);
     c.ratio[1] = ini_float(ini, "ratio_balanced", 0.0f);
@@ -220,6 +223,9 @@ bool ditto_save_settings() {
     bool ok = put("sharpness", s.sharpness, d.sharpness, true);
     ok = put("frame_weight", s.frameWeight, d.frameWeight, true) && ok;
     ok = put("anti_shimmer", s.antiShimmer, d.antiShimmer, false) && ok;
+    ok = put("temporal_clip_box", s.tempBox ? 1.0f : 0.0f, d.tempBox ? 1.0f : 0.0f, false) && ok;
+    ok = put("up_thin_lock", s.upThinLock ? 1.0f : 0.0f, d.upThinLock ? 1.0f : 0.0f, false) && ok;
+    ok = put("linear_blend", (float)s.linBlend, (float)d.linBlend, false) && ok;
     ok = put("frame_weight_override", s.frameWeightOverride ? 1.0f : 0.0f, d.frameWeightOverride ? 1.0f : 0.0f, false) && ok;
     ok = put("sharpen_mode", (float)s.sharpenMode, (float)d.sharpenMode, false) && ok;
     ok = put("relight", s.relight ? 1.0f : 0.0f, 0.0f, false) && ok;

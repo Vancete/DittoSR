@@ -93,7 +93,7 @@ private:
     VkDeviceMemory uboMem_ = VK_NULL_HANDLE;
     uint8_t *uboMap_ = nullptr;
     uint32_t uboStride_ = 256;
-    Img mda_[2], hist_[2], aux_[2], stab_[2], env_[2], change1_, dummy_;
+    Img mda_[2], hist_[2], aux_[2], stab_[2], change1_, dummy_, mom_[2];  // (mom_: the temporal clip box's luma moments)
     Img expo_[2];  // (the auto exposure, 1 x 1: the game asked for it and gave none)
     // (EXPERIMENTAL, Ditto Relight, as on D3D12: normal and depth, occlusion and bounce, the filter's x, the colour;
     // the temporal smoothing's history and its depth, ping-ponged - aoCur_ this frame's; aoOk_ valid, aoLast_ written)

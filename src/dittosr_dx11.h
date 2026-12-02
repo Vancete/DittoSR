@@ -20,6 +20,7 @@ struct DittoFrame11 {
     bool jitteredMv = false, depthInverted = false, hdr = true;
     float exposureMul = 1.0f;
     float preExposure = 1.0f;
+    float zNear = 0, metersPerUnit = 0;  // (the camera: unknown on D3D11's NGX - 0.1 m assumed)
     float reactiveMul = 1.0f;
     bool reset = false;
     bool autoExposure = false;  // (the game asked for it: measured by the convert pass when it gives no exposure)
@@ -60,7 +61,7 @@ private:
     ID3D11ComputeShader *csUpscaleFm_[2] = {};  // (1x, the motion pass fused in: [anti-shimmer]; null: the motion pass)
     ID3D11Buffer *cb_ = nullptr;
     ID3D11SamplerState *sampler_ = nullptr;
-    Tex mda_[2], hist_[2], aux_[2], stab_[2], env_[2], change1_, expo_[2];
+    Tex mda_[2], hist_[2], aux_[2], stab_[2], change1_, expo_[2], mom_[2];  // (mom_: the temporal clip box's luma moments)
     DXGI_FORMAT outFmt_ = DXGI_FORMAT_UNKNOWN;
     bool outUav_ = false, outOk_ = false;
     bool hdrFromFormat_ = false;

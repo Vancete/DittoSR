@@ -18,10 +18,12 @@ struct DittoConstants {
     float shareNear, encodePower, motionNear, splitClip;
     float history10, frameWeight, splitX, autoReactive;
     float autoExposure, historySharpen, fusedSharpen;
-    float envTol, envDecay, envGain, envRest;
-    float rampLo, rampHi, envRel, envCap, alphaSlow;
+    float upBits, spare2, depthStab, farNear;  // (upBits: 1 the temporal clip box, 2 the linear blend, 8 Reinhard's, 16 the blend alone)
+    float rampLo, rampHi, spare5, spare6, alphaSlow;
     float sharpenMode;
 };
+// (61 root constants and the table: 62 DWORDs of D3D12's 64 - at 63, 0.6.9's first build, CreateRootSignature failed on
+// a user's RTX 3070)
 static_assert(sizeof(DittoConstants) == 61 * 4, "the root constants");
 
 // One upscale's constants from the settings and the frame (DittoFrame or DittoFrameVk: the same numeric fields).
@@ -77,15 +79,23 @@ void ditto_fill_constants(DittoConstants &k, const DittoSettings &s, const Frame
     k.antiShimmer = as > 0.9f ? 0.9f : as;
     // (the sharpening in the upscale, its own pass skipped: D3D12 without the comparison - set by the driver)
     k.fusedSharpen = 0.0f;
-    k.rampLo = s.rampLo, k.rampHi = s.rampHi, k.envRel = s.envRel, k.alphaSlow = s.alphaSlow;
-    // (the envelope's cap by the ratio: half above 2x, 0.25 from 3x - there what it lets in is a coarser estimate)
-    k.envCap = s.envCap * (1.0f - 0.5f * hr);
+    k.rampLo = s.rampLo, k.rampHi = s.rampHi, k.alphaSlow = s.alphaSlow;
     // (the far share halved by 3x: there 8 pixels in 9 have no sample near each frame, and at 2x's far share their smooth
     // estimate is half of what a still pixel holds - harness, 3x: a pan's sharpness 0.73 -> 0.93 of the reference's, its
     // shimmer 3.79 -> 3.06, the still image 33.14 -> 33.40 dB and its shimmer 1.89 -> 1.56; the tiles 29.50 -> 29.37)
     k.shareFar *= 1.0f - 0.5f * hr;
-    k.envTol = s.envTol, k.envDecay = s.envDecay, k.envGain = s.envGain, k.envRest = s.envRest;
+    // (depth_stab, an experiment: far content at rest or slow steadier - farNear the nearness (1 - depth, ~ near /
+    // distance) below which a pixel is far: depth_stab_from metres; in full from twice that)
+    k.depthStab = s.depthStab < 0.0f ? 0.0f : s.depthStab > 1.0f ? 1.0f : s.depthStab;
+    {
+        float zn = fr.zNear > 0.0f ? fr.zNear : 0.1f, mpu = fr.metersPerUnit > 0.0f ? fr.metersPerUnit : 1.0f;
+        k.farNear = zn * mpu / (s.depthStabFrom > 1e-4f ? s.depthStabFrom : 1e-4f);
+    }
     k.sharpenMode = s.sharpenMode == 1 || s.sharpenMode == 2 ? (float)s.sharpenMode : 0.0f;
+    k.upBits = (float)((s.tempBox ? 1 : 0) | (s.linBlend ? 2 : 0) | (s.linBlend == 2 || s.linBlend == 3 ? 8 : 0) | (s.linBlend == 3 || s.linBlend == 4 ? 16 : 0) |
+                       (s.upThinLock ? 128 : 0));
+    // (CAS at its default sharpness, 0.6 - as reconstructed: skipped, as Off - its pass' cost for a change hardly seen)
+    if (k.sharpenMode == 0.0f && fabsf(s.sharpness - 0.6f) < 0.005f) k.sharpenMode = 2.0f;
 }
 
 // Ditto Relight's constants (shaders/ao_common.hlsli's cbuffer A, in order) - root constants on D3D12, a uniform

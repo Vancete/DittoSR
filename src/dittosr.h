@@ -2,6 +2,7 @@
 // described API-neutrally (DittoFrame, in FSR 3.1's conventions); the FidelityFX API front end fills it.
 #pragma once
 #include <d3d12.h>
+#include <math.h>
 #include <stdint.h>
 
 #include <vector>
@@ -9,13 +10,13 @@
 #include "ffx_api/ffx_upscale.h"
 
 // the version both front ends report (the FidelityFX API provider, the libxess.dll proxy)
-#define DITTOSR_VERSION "0.5.6"
+#define DITTOSR_VERSION "0.7.0"
 #define DITTOSR_VERSION_NAME "DittoSR " DITTOSR_VERSION
 
 struct DittoSettings {
     // a stable pixel's share of each new frame at rest: some 30 frames of history - what stands still is steady. What
     // moves with no motion vector of its own (grass swaying in its vertex shader) would show where it had been all that
-    // time: the envelope below finds it. (0.035 until 0.4.2; 0.15 for a while after, for that grass: the still image shimmered)
+    // time: the derived reactive mask catches some of it (a luma envelope did more - removed). (0.035 until 0.4.2; 0.15 for a while after, for that grass: the still image shimmered)
     float alphaRest = 0.1f;
     float conf = 0.05f;        // the confidence the narrow estimate is taken alone from (originally 0.3)
     float gammaRest = 3.0f;    // the history clip width at rest (1.5 until 0.4.2; 0 in the ini: the default)
@@ -27,7 +28,8 @@ struct DittoSettings {
     float mvSign = 1.0f;
     float motionGamma = 1.5f;  // the history clip width while moving (originally 0.9)
     float motionShare = 0.15f;  // the new frame's base share while moving (originally 0.3)
-    float motionMinMax = 1.0f; // how far the box is held within the samples' min / max while moving
+    float motionMinMax = 0.0f; // how far the box is held within the samples' min / max while moving (0: none - 1 until 0.6.9:
+                               // without it the harness' moving grass +0.2 - 0.3 dB, the wires' shimmer at 3x 3.29 -> 2.85)
     float sharpness = 0.6f;    // at rest 0 soft, 0.6 as reconstructed, 1 sharpened; moving, sharpened by it (sharpen.hlsl)
     // the sharpening's filter: 0 CAS; 1 RCAS (FSR 1's robust CAS: one weight for the 3 channels, less on noise) - the
     // sharpening pass then runs at every ratio (no fused sharpening); 2 off (no sharpening, no pass: the upscale writes
@@ -130,7 +132,7 @@ struct DittoSettings {
     // (originally 0.6 / 1.4 - at 2.3x most frames have no sample close: their blurred estimate blurred the history)
     // (shareFar 0.05: the pixels no sample landed near all but hold their history. What moves with no motion vector
     // then shows new in the pixels a sample reached and old in the others, a comb along its edges - The Legend of Zelda:
-    // Ocarina of Time's grass at 2x, the camera still (its Longshot port) - which the envelope below takes care of; at
+    // Ocarina of Time's grass at 2x, the camera still (its Longshot port) - which a luma envelope took care of (removed); at
     // 1, tried for it, a pan's sharpness fell from 0.77 to 0.47 of the reference's and its shimmer tripled)
     float shareFar = 0.2f;  // (0.05 until 0.4.2 and a while after; 0.2 by eye, with the rest share 0.1 and the rest clip 3; x 0.5 by 3x - constants.h)
     float shareNear = 3.0f;
@@ -160,20 +162,27 @@ struct DittoSettings {
     // (-1: by the ratio, 0.6 up to 2x and 0.45 from 3x - 0.4 and 0.2 until 0.4.2: the base share is higher in slow
     // motion now, alphaSlow)
     float antiShimmer = -1.0f;
+    // the temporal clip box (upscale.hlsl: at rest, the box's luma from its mean and spread over the frames) - on
+    bool tempBox = true;
+    // the thin-feature lock (on): lines one sample thin locked at rest - a wider clip box, less of each new frame (FSR's
+    // locks; upscale.hlsl)
+    bool upThinLock = true;
+    // the blend domain (D3D12; the menu's Blend domain - linear for the blend alone by default: Witcher 3's dark
+    // outlines against the sky lighter, +1.3 dB on the harness' wires at 1x for 0.008 ms): linBlend the new frame's estimate and the blend with the history in
+    // linear light (highlights smaller than a pixel keep their light)
+    int linBlend = 4;  // (0 encoded; 1 linear; 2 Reinhard's - the encoding's power alone undone; 3 Reinhard's, the blend alone - not the
+                       // new frame's estimate: the cheapest; 4 linear, the blend alone - dark edges against a bright HDR sky
+                       // (Witcher 3's outlines; the harness' grass sky=1 at 1x 20.5 -> 26.1 dB, at 3x as 1's))
     // the history's detail made up for its resampling blur in motion (upscale.hlsl): x its default strength (0.03 up to
     // 2x, 0.05 from 3x); 0 off
     float historySharpen = 1.0f;
+    // (an experiment, hidden) depth_stab: far content at rest or in slow motion steadier (upscale.hlsl) - its distant
+    // detail, many features a pixel, shimmers as the jitter samples it; 0 off. depth_stab_from: from how many metres
+    // (in full from twice that)
+    float depthStab = 0.0f, depthStabFrom = 30.0f;
     // the sharpening in the upscale, its own pass skipped (up to 2.5x - above it the separate pass): the gain
     // of the detail term; 0 the separate pass. On the ROG Ally 0.3 ms less at 1080p 2x
     float fusedSharpen = 1.0f;
-    // the envelope (motion.hlsl): each render pixel's luma range over the last frames - a min / max that narrows by
-    // envDecay of its width a frame, carried where the pixel went. A static pixel's jittered samples bounce within it,
-    // however aliased; a luma outside it by more than envTol + envRel x its width is something new there - what moved
-    // with no motion vector of its own, arriving - and raises the reactive mask by envGain per unit, up to envCap (0.5,
-    // half of it from 3x: what it lets in is a coarser estimate there), at rest only (envRest; fading out from half an
-    // output pixel a frame). envGain 0: off. Harness, 2x, thick blades swaying, the camera still: 0.31 of a blade's
-    // contrast shown against 0.20 without it, the still grass's shimmer 1.12 against 1.10
-    float envTol = 0.03f, envRel = 0.25f, envDecay = 0.05f, envGain = 40.0f, envCap = 0.5f, envRest = 1.0f;
     // the base share in slow motion: alphaSlow from rampLo to rampHi output pixels a frame (then on to the moving share
     // by 8) - a slow pan's history is resampled every frame, and more of the new frame keeps it sharp (the tiles at 1.8
     // px a frame, 2x: 30.5 -> 31.6 dB); alphaSlow 0: one ramp from the rest share to the moving one over rampLo..rampHi
@@ -216,6 +225,7 @@ struct DittoCreateInfo {
     uint32_t maxRenderW, maxRenderH, maxUpscaleW, maxUpscaleH;
 };
 
+void ditto_log(const char *fmt, ...);
 // One upscale: the game's resources with the states they are in, and how to read them
 struct DittoFrame {
     ID3D12GraphicsCommandList *cl = nullptr;
@@ -294,7 +304,7 @@ private:
     bool amd_ = false;  // (the device's vendor is AMD: fp16 = -1 picks the FP16 shaders)
     ID3D12DescriptorHeap *heap_ = nullptr;
     uint32_t heapSize_ = 0, heapNext_ = 0, descInc_ = 0;
-    Tex mda_[2], hist_[2], aux_[2], stab_[2], change1_, env_[2];
+    Tex mda_[2], hist_[2], aux_[2], stab_[2], change1_, mom_[2];  // (mom_: the temporal clip box's luma moments)
     Tex expo_[2];  // (the auto exposure, 1 x 1: the game asked for it and gave none)
     Tex aoNd_, aoRes_, aoF_, aoCol_;  // (EXPERIMENTAL, Ditto Relight: normal and depth, occlusion and bounce, the filter's x, the colour)
     // (... their temporal smoothing's history and its depth, ping-ponged (aoCur_ this frame's); aoOk_: valid, aoLast_:

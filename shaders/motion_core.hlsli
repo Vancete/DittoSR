@@ -1,14 +1,13 @@
 // The motion pass' checks for one render pixel (motion.hlsl, and the upscale at 1x - FUSED_MOTION): its uv, its convert
-// pass texel (mda4), its encoded luma and its 3x3's range (lc, lmn, lmx: 0, 1, 0 when neither the reactive test nor
-// the envelope is on). ax = x the motion's change against its neighbours' (rj), y the disocclusion, z the derived
-// reactive mask, w the luma; env = the luma envelope. The includer names the textures: MC_MDA (this frame's convert
-// pass), MC_PREVMDA (the last frame's), MC_PREVMOTION (the last frame's ax), MC_PREVENV (the last frame's envelope).
-void motionCore(float2 uv, float4 mda4, float lc, float lmn, float lmx, out float4 ax, out float2 env) {
+// pass texel (mda4), its encoded luma and its 3x3's range (lc, lmn, lmx: 0, 1, 0 when the reactive test is off). ax = x
+// the motion's change against its neighbours' (rj), y the disocclusion, z the derived reactive mask, w the luma. The
+// includer names the textures: MC_MDA (this frame's convert pass), MC_PREVMDA (the last frame's), MC_PREVMOTION (the
+// last frame's ax).
+void motionCore(float2 uv, float4 mda4, float lc, float lmn, float lmx, out float4 ax) {
     float2 puv = uv - 0.5 * mda4.xy;
     bool off = any(puv < 0.0) || any(puv > 1.0);
     if (reset > 0.5 || off) {
         ax = float4(0.0, 0.0, 0.0, lc);
-        env = float2(lc, lc);
         return;
     }
     // (the previous frame's motion where this pixel was: changed by over half a pixel more than its neighbours' -
@@ -43,19 +42,6 @@ void motionCore(float2 uv, float4 mda4, float lc, float lmn, float lmx, out floa
     if (autoReactive > 0.0) {
         float lp = MC_PREVMOTION.SampleLevel(linearClamp, puv, 0.0).w;
         rv = autoReactive * saturate((abs(lc - lp) - 2.0 * (lmx - lmn) - 0.06) * 5.0);
-    }
-    // (the envelope: the range this pixel's luma has taken over the last frames - a decaying min / max, carried where
-    // the pixel went. A static pixel's jittered samples bounce within it, however aliased; a luma outside it by more
-    // than the tolerance is something new there - what moved with no motion vector of its own, arriving: the samples'
-    // box, widened by the arrival itself, does not cut the history; this does, in the first frame)
-    env = float2(lc, lc);
-    if (envGain > 0.0) {
-        float2 pe = MC_PREVENV.SampleLevel(linearClamp, puv, 0.0);
-        float ex = max(max(lc - pe.y, pe.x - lc), 0.0);
-        float still = envRest > 0.5 ? 1.0 - saturate((length(0.5 * mda4.xy * os) - 0.5) / 1.5) : 1.0;
-        float wdt = pe.y - pe.x;
-        rv = max(rv, min(saturate((ex - envTol - envRel * wdt) * envGain), envCap) * still);
-        env = float2(min(lc, pe.x + envDecay * wdt), max(lc, pe.y - envDecay * wdt));
     }
     ax = float4(rj, dz, rv, lc);
 }

@@ -6,7 +6,8 @@
 //   AMD's DLL alongside, renamed <this DLL's name>.orig.dll, is optional. With it: every other effect (frame generation,
 // its swap chain) goes to it, an upscale context also gets AMD's FSR (the toggle key switches between them live; the
 // reactive mask generation goes to it), and a version override naming one of AMD's providers gets AMD's alone. Without
-// it: the upscaler alone - other effects are refused (FFX_API_RETURN_NO_PROVIDER), as a game sees a DLL without them.
+// it: the upscaler alone - other effects are refused (FFX_API_RETURN_NO_PROVIDER), as a game sees a DLL without them,
+// and a reactive mask the game asks to have generated is not drawn and not read (DittoSR derives its own).
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -84,6 +85,18 @@ struct UpscaleCtx {
     float velocity = -1.0f, reactiveness = -1.0f;
     float lastSharp = -1.0f, lastWeight = -1.0f;  // (the overrides last applied, for the log)
     uint32_t lastRw = 0, lastRh = 0, lastOw = 0, lastOh = 0, sizeLogs = 0;  // (the sizes last seen, for the log)
+    // The reactive masks the game asked to have generated while there is no AMD DLL to draw them (the last few: a game
+    // may alternate two). Nothing writes them, so an upscale that passes one of them gets no reactive mask instead, and
+    // DittoSR derives its own (auto_reactive) rather than reading a stale or uninitialised texture.
+    void *ungenerated[4] = {};
+    uint32_t ungeneratedNext = 0;
+    bool ungeneratedLogged = false;
+    bool is_ungenerated(const void *r) const {
+        if (!r) return false;
+        for (void *u : ungenerated)
+            if (u == r) return true;
+        return false;
+    }
 };
 
 // The frame weight from FSR 3.1's settings, so OptiScaler's presets land on DittoSR's steps: both at 1 (its Default)
@@ -418,10 +431,25 @@ FFX_API_ENTRY ffxReturnCode_t ffxDispatch(ffxContext *context, const ffxDispatch
     if (!desc) return FFX_API_RETURN_ERROR_PARAMETER;
     if (desc->type != FFX_API_DISPATCH_DESC_TYPE_UPSCALE) {
         if (c->real) return o_dispatch(&c->real, desc);
-        // (the reactive mask generation without AMD's DLL: nothing drawn - DittoSR reads the game's reactive mask, if any)
-        return desc->type == FFX_API_DISPATCH_DESC_TYPE_UPSCALE_GENERATEREACTIVEMASK ? FFX_API_RETURN_OK : FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE;
+        if (desc->type != FFX_API_DISPATCH_DESC_TYPE_UPSCALE_GENERATEREACTIVEMASK) return FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE;
+        // (the reactive mask generation without AMD's DLL: nothing drawn, and the mask it names is left out of the
+        // upscales that pass it - UpscaleCtx::ungenerated)
+        void *out = ((const ffxDispatchDescUpscaleGenerateReactiveMask *)desc)->outReactive.resource;
+        if (out && !c->is_ungenerated(out)) {
+            c->ungenerated[c->ungeneratedNext++ % 4] = out;
+            if (!c->ungeneratedLogged)
+                c->ungeneratedLogged = true, ditto_log("reactive mask generation without AMD's DLL: the mask %p is not drawn, DittoSR derives its own\n", out);
+        }
+        return FFX_API_RETURN_OK;
     }
     const ffxDispatchDescUpscale *d = (const ffxDispatchDescUpscale *)desc;
+    // (a reactive mask nobody drew: none instead, as if the game gave none)
+    ffxDispatchDescUpscale withoutReactive;
+    if (!c->real && c->is_ungenerated(d->reactive.resource)) {
+        withoutReactive = *d;
+        withoutReactive.reactive = {};
+        d = &withoutReactive;
+    }
     // the toggle (a key press: the other upscaler from this frame on, its history started again)
     static bool down;
     bool now = g_cfg.toggleKey && (GetAsyncKeyState(g_cfg.toggleKey) & 0x8000);

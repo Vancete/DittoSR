@@ -6,6 +6,12 @@
 //     scene=tiles     a detailed background panning, a nearer square moving the other way (disocclusion, ghosting)
 //     scene=glints    a dark ground with small, very bright HDR sparks panning (flashes: flick=1's sparkle)
 //     scene=grass     thin grass blades over a cracked ground, the camera panning (one motion for every depth: a turn)
+//     scene=wires     power cables 0.3 - 1.5 output pixels thick and a chain-link fence (bars 0.7 pixels, 11 apart)
+//                     against a bright sky, panning by vel as the grass (vel=0: at rest) - geometry thinner than a render
+//                     pixel at 3x, what flickers most there
+//     scene=fire      a fire: a flipbook particle - an ellipse of bright HDR noise (1 - 8) whose texture is another
+//                     every flip= frames (3), as games animate fire and smoke, with no motion vectors and no depth of its
+//                     own - over a dim textured wall, the camera panning by vel (vel=0: still)
 //     scene=corner    a wall receding to the right under a ceiling, a thin bright HDR strip of light along their joint,
 //                     the camera still - Ditto Relight's GI from a light nearly in a surface's plane (it should fade
 //                     smoothly down the wall); the scene's own lighting flat, so what Relight adds shows alone;
@@ -33,6 +39,9 @@
 //     autoexp=0       1: FSR's auto exposure flag (no exposure texture given - the upscaler measures it, as The Witcher 3 asks)
 //     mvs=1           the motion vectors handed to the upscaler x this (0.8: 20 % short - a game's imprecise ones; the
 //                     clip has to catch what they miss)
+//     ghost=0         1: the ghosting - over the last 8 frames, the pixels uncovered within the 8 frames before (their
+//                     centre's depth farther now than then: a moving object's trail), the output's mean error there
+//                     against the reference (x 1000, perceptual; tiles: the square's trail)
 //     out=1440x810    the output size (the render: out / ratio); psnr=0: the GPU time alone (no reference, no PNGs)
 //     api=dx12        or dx11: the upscaler on D3D11 through the DLL's NGX exports (dll=nvngx.dll), as OptiScaler hands
 //                     it a game's DLSS inputs (DITTO_D3D11_DEBUG=1: the D3D11 debug layer); or vk: the upscaler on
@@ -45,7 +54,8 @@
 // middle and last frames, PNGs of both; with an integer pan (grass), the shimmer - the mean difference between frame t
 // and frame t - 1 shifted by the pan over the last 16 frames, 0 for a perfect upscaler (x 1000, perceptual); the flicker,
 // any scene and speed, with flick=1: over the last 8 frames, on a central 640 x 360, the output's change between frames against the
-// reference's (x 1000, perceptual).
+// reference's (x 1000, perceptual); the ghosting with ghost=1 (see above).
+// test/bench.py runs a matrix of these at 1x and 3x, DittoSR against AMD's FSR.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
@@ -79,7 +89,8 @@ struct ffxCreateBackendDX12Desc {
 
 static uint32_t OW = 1440, OH = 810;  // (out=)
 static uint32_t RW = 960, RH = 540;
-static bool g_grass, g_glints, g_corner;
+static bool g_grass, g_glints, g_corner, g_wires, g_fire;
+static int g_flip = 3;  // (fire: a new texture every this many frames)
 static bool g_out11;  // (outfmt=r11g11b10: the output R11G11B10_FLOAT, as many D3D12 games hand FSR theirs)
 static float g_vel = 3.0f, g_dense = 1.0f, g_blur = 0.0f, g_mvs = 1.0f, g_radiance = 1.0f;
 static int g_wobble = 0, g_light = 0, g_sky = 0, g_spec = 0;
@@ -278,8 +289,70 @@ static Sample glints(float x, float y, float t) {
     s.rgb[0] = c, s.rgb[1] = 0.95f * c, s.rgb[2] = 0.85f * c;
     return s;
 }
+// wires: power cables - 6 gently curving lines 0.3 - 1.55 output pixels thick, dark - and below, a chain-link fence (2
+// diagonal families of bars 0.7 pixels wide, 11 apart, nearer) over a ground, against a bright HDR sky; the camera pans by
+// vel output pixels a frame, every depth alike (a turn)
+static Sample wires(float x, float y, float t) {
+    Sample s;
+    float sx = x + pan_pos(t), sy = y;
+    s.mv[0] = pan_vel(t), s.mv[1] = 0;
+    if (sy > OH * 0.55f) {
+        float u = fmodf(sx + sy + 100000.0f, 11.0f), v = fmodf(sx - sy + 100000.0f, 11.0f);
+        if (u < 0.7f * 1.41421f || v < 0.7f * 1.41421f) {  // (0.7 wide across the diagonal)
+            s.rgb[0] = 0.55f, s.rgb[1] = 0.55f, s.rgb[2] = 0.6f;
+            s.depth = 0.5f;
+            return s;
+        }
+        float g = 0.25f + 0.08f * sinf(sx * 0.05f) * sinf(sy * 0.07f);
+        s.rgb[0] = g, s.rgb[1] = 0.85f * g, s.rgb[2] = 0.6f * g;
+        s.depth = 0.2f;
+        return s;
+    }
+    for (int i = 0; i < 6; i++) {
+        float yc = 60.0f + i * 55.0f + 25.0f * sinf(sx * 0.004f + i * 1.7f), sl = 25.0f * 0.004f * cosf(sx * 0.004f + i * 1.7f);
+        float th = 0.3f + 0.25f * i, d = fabsf(sy - yc) / sqrtf(1.0f + sl * sl);
+        if (d < 0.5f * th) {
+            s.rgb[0] = s.rgb[1] = s.rgb[2] = 0.03f;
+            s.depth = 0.3f;
+            return s;
+        }
+    }
+    float k = 3.0f + 2.0f * (1.0f - sy / OH);
+    s.rgb[0] = 0.75f * k, s.rgb[1] = 0.85f * k, s.rgb[2] = k;
+    s.depth = 0.0f;
+    return s;
+}
+// fire: value noise (cells of 9 output pixels, bilinear between their random values) with a new seed every g_flip
+// frames - each flipbook frame a different pattern - in an ellipse fading at its border, over a dim wall
+static float vnoise(float x, float y, int seed) {
+    float cx = x / 9.0f, cy = y / 9.0f;
+    int ix = (int)floorf(cx), iy = (int)floorf(cy);
+    float fx = cx - ix, fy = cy - iy;
+    fx = fx * fx * (3 - 2 * fx), fy = fy * fy * (3 - 2 * fy);
+    float a = hf(ix + seed * 131, iy, 30), b = hf(ix + 1 + seed * 131, iy, 30), c = hf(ix + seed * 131, iy + 1, 30), d = hf(ix + 1 + seed * 131, iy + 1, 30);
+    return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy;
+}
+static Sample fire(float x, float y, float t) {
+    Sample s;
+    float sx = x + pan_pos(t), sy = y;
+    s.mv[0] = pan_vel(t), s.mv[1] = 0;
+    s.depth = 0.2f;
+    float w = 0.08f + 0.04f * hf((int)floorf(sx * 0.25f), (int)floorf(sy * 0.25f), 31);  // (the wall)
+    s.rgb[0] = w, s.rgb[1] = 0.9f * w, s.rgb[2] = 0.8f * w;
+    float ex = (sx - pan_pos(0) - OW * 0.5f) / (OW * 0.22f), ey = (sy - OH * 0.5f) / (OH * 0.3f);
+    float r = ex * ex + ey * ey;
+    if (r < 1.0f) {
+        int seed = (int)floorf(t / g_flip);
+        float n = vnoise(sx, sy, seed) * 0.7f + vnoise(sx * 2.3f, sy * 2.3f, seed + 7) * 0.3f;
+        float k = (1.0f - r) * (1.0f + 7.0f * n * n);
+        s.rgb[0] += 1.0f * k, s.rgb[1] += 0.55f * k, s.rgb[2] += 0.15f * k;
+    }
+    return s;
+}
 static Sample sceneLit(float x, float y, float t) {
+    if (g_fire) return fire(x, y, t);
     if (g_glints) return glints(x, y, t);
+    if (g_wires) return wires(x, y, t);
     if (g_corner) return corner(x, y, t);
     if (!g_grass) return tiles(x, y, t);
     if (g_blur <= 0.0f) return grass(x, y, t);
@@ -982,6 +1055,11 @@ int main(int argc, char **argv) {
     g_grass = !strcmp(opt(argc, argv, "scene", "tiles"), "grass");
     g_glints = !strcmp(opt(argc, argv, "scene", "tiles"), "glints");
     g_corner = !strcmp(opt(argc, argv, "scene", "tiles"), "corner");
+    g_wires = !strcmp(opt(argc, argv, "scene", "tiles"), "wires");
+    g_fire = !strcmp(opt(argc, argv, "scene", "tiles"), "fire");
+    g_flip = atoi(opt(argc, argv, "flip", "3"));
+    if (g_flip < 1) g_flip = 1;
+    bool ghost = atoi(opt(argc, argv, "ghost", "0")) != 0;
     g_vel = (float)atof(opt(argc, argv, "vel", "3"));
     g_wobble = atoi(opt(argc, argv, "wobble", "0"));
     g_stop = atoi(opt(argc, argv, "stop", "0"));
@@ -1011,7 +1089,7 @@ int main(int argc, char **argv) {
     int lag = 0;
     for (int k : {1, 2, 4})
         if (!lag && (k == 1 || !g_wobble) && fabsf(g_vel * k - roundf(g_vel * k)) < 1e-4f) lag = k;
-    bool shimmer = (g_grass || g_glints) && lag > 0 && !g_light && !g_spec && g_wind <= 0.0f && !fgMode;  // (the light breaks the pan's shift: no shimmer then)
+    bool shimmer = (g_grass || g_glints || g_wires) && lag > 0 && !g_light && !g_spec && g_wind <= 0.0f && !fgMode;  // (the light breaks the pan's shift: no shimmer then)
 
     Api *api = vk ? (Api *)new Vk() : dx11 ? (Api *)new Dx11() : (Api *)new Dx12();
     if (!api->init(atoi(opt(argc, argv, "gpu", "-1")))) return printf("no GPU\n"), 1;
@@ -1108,6 +1186,9 @@ int main(int argc, char **argv) {
     int sparkN = 0;
     double sparkMax = 0;  // (the worst pixel: its excess over the reference's 3x3 brightest, x that brightest)
     int psnrN = 0, shimN = 0, flickN = 0;
+    double ghostSum = 0;
+    size_t ghostPx = 0;
+    const int GHOST_N = 8, GHOST_BACK = 8;
     const uint32_t FLICK_W = OW < 640 ? OW : 640, FLICK_H = OH < 360 ? OH : 360;
     const int FLICK_N = 9;
     std::vector<float> fo(FLICK_W * FLICK_H * 3), fop(fo.size()), fg(fo.size()), fgp(fo.size()), lo(fo.size()), lg(fo.size());
@@ -1191,7 +1272,8 @@ int main(int argc, char **argv) {
         bool psnrFrame = measure && (t == frames - 1 || t == frames / 2 || (g_stop > 0 && ts > 0 && (ts & (ts - 1)) == 0) || (fgMode && t >= frames - 8));
         bool shimFrame = shimmer && t >= frames - 16 - lag;
         bool flickFrame = measure && flick && t >= frames - FLICK_N;
-        bool grab = psnrFrame || shimFrame || flickFrame;
+        bool ghostFrame = measure && ghost && t >= frames - GHOST_N && t >= GHOST_BACK;
+        bool grab = psnrFrame || shimFrame || flickFrame || ghostFrame;
         api->end(fgMode == 1 ? fgOut : out, grab);
         if (t >= 8) upMs += api->wallMs, gpuMs.push_back(api->gpu_ms());
         if (api->lost()) return 1;
@@ -1269,6 +1351,25 @@ int main(int argc, char **argv) {
             }
             std::swap(fo, fop), std::swap(fg, fgp);
         }
+        // the ghosting: the pixels uncovered within the last GHOST_BACK frames (their centre farther now than then -
+        // reversed-Z: a smaller depth), the output's error there against the scene supersampled 4x4
+        if (ghostFrame) {
+            for (uint32_t y = 0; y < OH; y++)
+                for (uint32_t x = 0; x < OW; x++) {
+                    float d0 = scene(x + 0.5f, y + 0.5f, tr).depth;
+                    bool un = false;
+                    for (int k = 1; k <= GHOST_BACK && !un; k++) un = scene(x + 0.5f, y + 0.5f, tr - k).depth > d0 + 1e-4f;
+                    if (!un) continue;
+                    float ref[3] = {0, 0, 0};
+                    for (int sy = 0; sy < 4; sy++)
+                        for (int sx = 0; sx < 4; sx++) {
+                            Sample s = scene(x + (sx + 0.5f) / 4, y + (sy + 0.5f) / 4, tr);
+                            for (int c = 0; c < 3; c++) ref[c] += s.rgb[c] / 16;
+                        }
+                    for (int c = 0; c < 3; c++) ghostSum += fabs(cur[((size_t)y * OW + x) * 3 + c] - perceptual(ref[c]));
+                    ghostPx++;
+                }
+        }
         if (shimFrame) ring[t % lag] = cur;
         if (!psnrFrame) continue;
         const std::vector<float> &o = cur;
@@ -1306,6 +1407,7 @@ int main(int argc, char **argv) {
     if (psnrN) printf("mean PSNR %.2f dB, ", psnrSum / psnrN);
     if (shimN) printf("shimmer %.2f, ", 1000.0 * shimSum / shimN);
     if (flickN) printf("flicker %.2f, ", 1000.0 * flickSum / flickN);
+    if (ghostPx) printf("ghost %.2f, ", 1000.0 * ghostSum / (ghostPx * 3.0));
     if (sparkN) printf("sparkle %.3f (%.3f %% px, worst x%.2f), ", 1000.0 * sparkSum / sparkN, sparkPx / sparkN, sparkMax);
     printf("%.3f ms GPU an upscale (median; %.3f ms wall clock)\n", gmed, upMs / (frames - 8));
     // menu=WxH: the in-game menu as the Vulkan window draws it (its frame times those of these upscales), over a grey
