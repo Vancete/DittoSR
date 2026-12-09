@@ -518,7 +518,7 @@ float *slider_of(DittoSettings &s, int i) {
 }
 const float kShimmer[] = {-1.0f, 0.0f, 0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9f};
 const int kShimmerCount = sizeof kShimmer / sizeof kShimmer[0];
-const char *kDebugNames[] = {"Off", "Motion", "New frame's share", "Stability", "Clip / cut / confidence"};
+const char *kDebugNames[] = {"Off", "Motion", "New frame's share", "Stability", "Clip / cut / confidence", "Reprojection error", "Warp (history red, frame cyan)", "Jitter"};
 
 // the curve's points: k kept between its neighbours (0.01 apart) and in [0, 1]; a point added at (x, y) - its index,
 // -1: none (8 already, or too near one); an inner point removed
@@ -582,12 +582,12 @@ bool adjust(DittoSettings &s, int i, int dir) {
         return true;
     }
     case I_SHIMMER: s.antiShimmer = kShimmer[(shimmer_index(s.antiShimmer) + (dir < 0 ? kShimmerCount - 1 : 1)) % kShimmerCount]; return true;
-    case I_DEBUG: {  // (Off, 2, 3, 4: the motion view, 1, from the ini only)
-        const int order[4] = {0, 2, 3, 4};
+    case I_DEBUG: {  // (Off, 2 - 7: the motion view, 1, from the ini only)
+        const int order[7] = {0, 2, 3, 4, 5, 6, 7};
         int k = 0;
-        for (int j = 0; j < 4; j++)
+        for (int j = 0; j < 7; j++)
             if (order[j] == s.debugView) k = j;
-        s.debugView = order[(k + (dir < 0 ? 3 : 1)) % 4];
+        s.debugView = order[(k + (dir < 0 ? 6 : 1)) % 7];
         return true;
     }
     case I_INDICATOR: s.indicator = !s.indicator; return true;
@@ -900,7 +900,7 @@ float build(Ui &u, const DittoSettings &s, float W, float H) {
     }
     y += 10 * S;
     section("ADVANCED");
-    choice_row(I_DEBUG, "Debug view", kDebugNames[s.debugView < 0 || s.debugView > 4 ? 0 : s.debugView]);
+    choice_row(I_DEBUG, "Debug view", kDebugNames[s.debugView < 0 || s.debugView > 7 ? 0 : s.debugView]);
     toggle_row(I_INDICATOR, "Indicator", s.indicator);
     y += 12 * S;
 

@@ -32,8 +32,8 @@ const char *const kShimmerNames[] = {"Auto", "Off", "0.1", "0.2", "0.3", "0.4", 
 const int kShimmerCount = sizeof kShimmer / sizeof kShimmer[0];
 
 // (the motion view, 1, from dittosr.ini's debug_view only, as in the F7 menu: shown when set there, not picked here)
-const char *const kDebugNames[] = {"Off", "Motion", "New frame's share", "Stability", "Clip / cut / confidence"};
-const bool kDebugDisabled[] = {false, true, false, false, false};
+const char *const kDebugNames[] = {"Off", "Motion", "New frame's share", "Stability", "Clip / cut / confidence", "Reprojection error", "Warp (history red, frame cyan)", "Jitter"};
+const bool kDebugDisabled[] = {false, true, false, false, false, false, false, false};
 const int kDebugCount = sizeof kDebugNames / sizeof kDebugNames[0];
 
 int shimmer_index(float v) {

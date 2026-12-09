@@ -26,6 +26,7 @@ cbuffer C : register(b0) {
     float hasExposure;    // 1: t5 holds the game's 1x1 exposure
     float hasReactive;    // 1: t6 holds the game's reactive mask
     float debugView;      // 1: the motion as colour; 2: the new frame's share; 3: the stability level; 4: r = the clip (t - 1), g = cut, b = confidence
+                          // 5: the reprojection error; 6: the warp (history red, frame cyan); 7: the jitter plot (upscale.hlsl)
     float indicator;      // 1: DittoSR's face in the corner (DittoSR is running; common.hlsli indicatorAt)
     float motionGamma;    // the history clip width while moving (0.9 originally)
     float motionShare;    // the new frame's base share while moving (0.3)

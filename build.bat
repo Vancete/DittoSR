@@ -25,9 +25,11 @@ set FXC=fxc.exe
 where fxc.exe >nul 2>nul || set FXC="%WindowsSdkVerBinPath%x64\fxc.exe"
 
 rem D3D12 (DXIL)
-for %%s in (convert motion upscale sharpen aoprep aofilter aotemporal aocompose aolut aocacao aocurve aoatrous aolocal aorecon fg_field fg_dilate fg_warp) do (
+for %%s in (convert motion upscale sharpen aoprep aofilter aotemporal aocompose aolut aocacao aocurve aoatrous aolocal aorecon fg_field fg_splat fg_warp) do (
   %DXC% -nologo -T cs_6_0 -E main -O3 -Fh "%OUT%\gen\cs_%%s.h" -Vn g_cs_%%s "%ROOT%shaders\%%s.hlsl" || exit /b 1
 )
+rem the frame generation's splat, its second pass: the winners' fields
+%DXC% -nologo -T cs_6_0 -D FG_SPLAT_MOTION=1 -E main -O3 -Fh "%OUT%\gen\cs_fg_splat_motion.h" -Vn g_cs_fg_splat_motion "%ROOT%shaders\fg_splat.hlsl" || exit /b 1
 rem Ditto Relight: its main pass in 16 x 16 groups (CORTAO's cache advice)
 %DXC% -nologo -T cs_6_0 -D AO_WG=16 -E main -O3 -Fh "%OUT%\gen\cs_aomain16.h" -Vn g_cs_aomain16 "%ROOT%shaders\aomain.hlsl" || exit /b 1
 rem Ditto Relight's fused passes: its mips in one pass, CACAO's 2 passes in one

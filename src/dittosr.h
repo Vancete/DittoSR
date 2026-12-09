@@ -10,7 +10,7 @@
 #include "ffx_api/ffx_upscale.h"
 
 // the version both front ends report (the FidelityFX API provider, the libxess.dll proxy)
-#define DITTOSR_VERSION "0.7.0"
+#define DITTOSR_VERSION "0.7.1"
 #define DITTOSR_VERSION_NAME "DittoSR " DITTOSR_VERSION
 
 struct DittoSettings {
@@ -185,10 +185,13 @@ struct DittoSettings {
     float fusedSharpen = 1.0f;
     // the base share in slow motion: alphaSlow from rampLo to rampHi output pixels a frame (then on to the moving share
     // by 8) - a slow pan's history is resampled every frame, and more of the new frame keeps it sharp (the tiles at 1.8
-    // px a frame, 2x: 30.5 -> 31.6 dB); alphaSlow 0: one ramp from the rest share to the moving one over rampLo..rampHi
-    float alphaSlow = 0.15f, rampLo = 0.25f, rampHi = 1.0f;
+    // px a frame, 2x: 30.5 -> 31.6 dB; rampHi 2, was 1: a slow pan's thin far lines no longer crawl - 4 steadier
+    // still, the tiles' fine lines softer); alphaSlow 0: one ramp from the rest share to the moving one over
+    // rampLo..rampHi
+    float alphaSlow = 0.15f, rampLo = 0.25f, rampHi = 2.0f;
     bool indicator = false;
-    int debugView = 0;  // 1: the motion; 2: the new frame's share; 3: the stability level; 4: clip / cut / confidence
+    int debugView = 0;  // 1: the motion; 2: the new frame's share; 3: the stability level; 4: clip / cut / confidence;
+                        // 5: the reprojection error; 6: the warp (the moved history red, the new frame cyan); 7: the jitter plot
 };
 
 // The curve's spline (the menu draws it, the composition applies it): the natural cubic spline's second derivatives

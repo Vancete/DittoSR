@@ -16,6 +16,9 @@
 //                     the camera still - Ditto Relight's GI from a light nearly in a surface's plane (it should fade
 //                     smoothly down the wall); the scene's own lighting flat, so what Relight adds shows alone;
 //                     dolly=0.01: the camera moving toward it that much a frame (driving: every depth changing)
+//     scene=orbit     the camera turning round a car by vel degrees a frame (3; 0.3 - 1.7 x that by turns, as a hand on a
+//                     gamepad's right stick), 12 thin posts round it, a ground and a city's walls under a sky: parallax
+//                     at every depth and the background uncovered round the car - frame generation's hardest case
 //     frames=64, ratio=1.5 (output / render; output 1440x810), vel=3 (grass: output pixels a frame), sharpen=0,
 //                     dense=1 (grass: blades x dense, thinner by its square root), wobble=0 (grass: the speed vel - wobble, vel,
 //                     vel + wobble in turn), blur=0 (grass: motion blur over
@@ -23,7 +26,10 @@
 //     stop=0          grass: the pan stops after this frame (stop=24: how fast the image gets sharp again at rest)
 //     fg=0            1: FSR 3.1's frame generation through the DLL (D3D12; its own context: no AMD's DLL alongside) -
 //                     the in-between image (half a frame back) measured against the scene then; 2: the frame itself
-//                     measured the same way (as if shown twice - the baseline)
+//                     measured the same way (as if shown twice - the baseline); 3: the mean of that frame and the one
+//                     before (a blend - the other baseline). fgn=8: the last this many in-between images measured; with
+//                     fg=, also the contours' PSNR - on the pixels within 6 of a jump of more than 1 pixel in the
+//                     scene's motion (the edges an in-between image gets wrong first)
 //     sky=0           grass: 1 - dark blades against a bright HDR sky (6 - 25)
 //     wind=0          grass: the blades sway in the wind, their tips this many pixels (period ~19 frames), with no
 //                     motion vectors of their own - as games animate foliage and hair
@@ -49,6 +55,8 @@
 //                     optional feature, as the least a game may hand over; gpu= its physical device's index
 //     outfmt=rgba16f  or rgba8: the output's format (the Vulkan passes are compiled per output format); r11g11b10 (D3D12
 //                     only): R11G11B10_FLOAT, as many D3D12 games hand FSR theirs
+//     (DITTO_D3D12_DEBUG=1 in the environment: the D3D12 debug layer, its warnings and errors printed; 2: with
+//     GPU-based validation)
 // Reported: the upscale's GPU time (timestamps either side of its dispatch, the median); PSNR against the scene
 // supersampled 4x4 at output size (in a perceptual domain: sqrt of Reinhard), at the
 // middle and last frames, PNGs of both; with an integer pan (grass), the shimmer - the mean difference between frame t
@@ -89,7 +97,7 @@ struct ffxCreateBackendDX12Desc {
 
 static uint32_t OW = 1440, OH = 810;  // (out=)
 static uint32_t RW = 960, RH = 540;
-static bool g_grass, g_glints, g_corner, g_wires, g_fire;
+static bool g_grass, g_glints, g_corner, g_wires, g_fire, g_orbit;
 static int g_flip = 3;  // (fire: a new texture every this many frames)
 static bool g_out11;  // (outfmt=r11g11b10: the output R11G11B10_FLOAT, as many D3D12 games hand FSR theirs)
 static float g_vel = 3.0f, g_dense = 1.0f, g_blur = 0.0f, g_mvs = 1.0f, g_radiance = 1.0f;
@@ -180,6 +188,126 @@ static uint32_t hash(int32_t a, int32_t b) {
     return h;
 }
 static float hf(int32_t a, int32_t b, int k) { return (float)(hash(a * 7 + k, b * 13 - k) & 0xffff) / 65535.0f; }
+
+// orbit (scene=orbit): the camera turning round a car as a gamepad's right stick turns it - a third-person game's view,
+// what frame generation finds hardest (parallax at every depth, the background uncovered round the car, thin posts
+// crossing everything). The car (a panelled body and a cabin with dark windows) at the centre; 12 posts 5 cm thick and
+// 3 m high, banded - 8 at 4.5 m round the car (the camera passes close by them), 4 at 12 m -; a ground of 1 m tiles; a
+// city's walls of lit windows at 40 m under a sky. The camera 7 m from the car, 1.6 m up, looking at it (the vertical
+// fov 1 radian, as the dispatch says): its turn vel degrees a frame on average, speeding up and easing off (0.3 - 1.7 x)
+// every 32 frames
+struct V3 {
+    float x, y, z;
+};
+static V3 operator+(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+static V3 operator-(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+static V3 operator*(V3 a, float k) { return {a.x * k, a.y * k, a.z * k}; }
+static float dot3(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static V3 cross3(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+static V3 norm3(V3 a) { return a * (1.0f / sqrtf(dot3(a, a))); }
+struct OrbitCam {
+    V3 c, f, r, u;
+    float tx, ty;
+};
+static OrbitCam orbit_cam(float t) {
+    const float w = g_vel * 0.0174533f, P = 32.0f;
+    float a = 0.6f + w * t + 0.7f * w * P / 6.2832f * sinf(6.2832f * t / P);
+    OrbitCam k;
+    k.c = {7.0f * sinf(a), 1.6f, 7.0f * cosf(a)};
+    k.f = norm3(V3{0.0f, 0.7f, 0.0f} - k.c), k.r = norm3(cross3(k.f, V3{0, 1, 0})), k.u = cross3(k.r, k.f);
+    k.ty = tanf(0.5f), k.tx = k.ty * OW / OH;
+    return k;
+}
+// a ray against a box: nearer than tn, the distance and the face's normal
+static bool orbit_box(V3 o, V3 d, V3 b0, V3 b1, float &tn, V3 &n) {
+    float t0 = 0.0f, t1 = 1e30f;
+    const float *po = &o.x, *pd = &d.x, *p0 = &b0.x, *p1 = &b1.x;
+    int axis = -1;
+    float sgn = 1;
+    for (int i = 0; i < 3; i++) {
+        if (fabsf(pd[i]) < 1e-9f) {
+            if (po[i] < p0[i] || po[i] > p1[i]) return false;
+            continue;
+        }
+        float a = (p0[i] - po[i]) / pd[i], b = (p1[i] - po[i]) / pd[i];
+        float s = -1;
+        if (a > b) std::swap(a, b), s = 1;
+        if (a > t0) t0 = a, axis = i, sgn = s;
+        t1 = fminf(t1, b);
+    }
+    if (t0 > t1 || axis < 0 || t0 >= tn) return false;
+    tn = t0, n = {0, 0, 0}, (&n.x)[axis] = sgn;
+    return true;
+}
+static Sample orbit(float x, float y, float t) {
+    Sample s;
+    OrbitCam k = orbit_cam(t);
+    V3 d = norm3(k.f + k.r * ((2.0f * x / OW - 1.0f) * k.tx) + k.u * ((1.0f - 2.0f * y / OH) * k.ty)), o = k.c;
+    float tn = 1e30f;
+    V3 n = {0, 1, 0}, col = {0, 0, 0};
+    int what = 0;  // (0 the sky, 1 the ground, 2 the walls, 3 the body, 4 the cabin, 5 a post)
+    if (d.y < 0) tn = -o.y / d.y, what = 1;
+    {  // (the walls: the cylinder of radius 40 round the car, from inside)
+        float a = d.x * d.x + d.z * d.z, b = o.x * d.x + o.z * d.z, c = o.x * o.x + o.z * o.z - 1600.0f;
+        float tw = (-b + sqrtf(b * b - a * c)) / a;
+        if (tw < tn) {
+            V3 p = o + d * tw;
+            float ang = atan2f(p.z, p.x) * 40.0f;  // (along the walls, in metres)
+            int bi = (int)floorf(ang / 9.0f);
+            if (p.y < 6.0f + 16.0f * hf(bi, 3, 30)) tn = tw, what = 2, n = norm3(V3{-p.x, 0, -p.z});
+        }
+    }
+    if (orbit_box(o, d, {-0.9f, 0.25f, -2.1f}, {0.9f, 1.0f, 2.1f}, tn, n)) what = 3;
+    if (orbit_box(o, d, {-0.75f, 1.0f, -1.1f}, {0.75f, 1.45f, 0.9f}, tn, n)) what = 4;
+    for (int i = 0; i < 12; i++) {  // (the posts: vertical cylinders)
+        float pa = i < 8 ? 0.3927f + i * 0.7854f : 0.17f + (i - 8) * 1.5708f, pr = i < 8 ? 4.5f : 12.0f;
+        float px = pr * cosf(pa), pz = pr * sinf(pa), ox = o.x - px, oz = o.z - pz;
+        float a = d.x * d.x + d.z * d.z, b = ox * d.x + oz * d.z, c = ox * ox + oz * oz - 0.025f * 0.025f, disc = b * b - a * c;
+        if (disc < 0) continue;
+        float tp = (-b - sqrtf(disc)) / a;
+        float py = o.y + d.y * tp;
+        if (tp > 0 && tp < tn && py < 3.0f) tn = tp, what = 5, n = norm3(V3{ox + d.x * tp, 0, oz + d.z * tp});
+    }
+    const V3 L = norm3(V3{0.4f, 0.8f, 0.3f});
+    float lit = 0.35f + 0.9f * fmaxf(dot3(n, L), 0.0f);
+    V3 p = o + d * tn;
+    if (what == 0) {
+        float h = fmaxf(d.y, 0.0f);
+        col = V3{1.6f, 2.2f, 3.4f} * (1.0f - 0.5f * h) + V3{2.0f, 1.5f, 1.0f} * (6.0f * powf(fmaxf(dot3(d, L), 0.0f), 32.0f));
+    } else if (what == 1) {
+        int ix = (int)floorf(p.x), iz = (int)floorf(p.z);
+        float g = ((ix + iz) & 1) ? 0.30f : 0.22f;
+        g *= 0.8f + 0.4f * hf((int)floorf(p.x * 8.0f), (int)floorf(p.z * 8.0f), 31);
+        if (fabsf(p.x - roundf(p.x)) < 0.03f || fabsf(p.z - roundf(p.z)) < 0.03f) g = 0.9f;  // (the joints, light)
+        col = V3{g, g * 0.95f, g * 0.85f} * lit;
+    } else if (what == 2) {
+        float ang = atan2f(p.z, p.x) * 40.0f;
+        int wx = (int)floorf(ang / 1.5f), wy = (int)floorf(p.y / 1.8f);
+        float fx = ang / 1.5f - wx, fy = p.y / 1.8f - wy;
+        bool win = fx > 0.25f && fx < 0.75f && fy > 0.3f && fy < 0.8f;
+        float on = hf(wx, wy, 32) < 0.35f ? 3.0f + 4.0f * hf(wx, wy, 33) : 0.08f;
+        col = win ? V3{on, on * 0.85f, on * 0.6f} : V3{0.35f, 0.33f, 0.3f} * (0.8f + 0.4f * hf((int)floorf(ang / 9.0f), 4, 34));
+    } else if (what == 3) {
+        float panel = fabsf(fmodf(p.z + 10.25f, 0.7f) - 0.35f) > 0.33f || fabsf(p.y - 0.6f) < 0.012f ? 0.25f : 1.0f;
+        col = V3{0.9f, 0.12f, 0.08f} * (lit * panel);
+    } else if (what == 4) {
+        bool glass = p.y > 1.07f && p.y < 1.4f && fabsf(n.y) < 0.5f;
+        col = glass ? V3{0.05f, 0.07f, 0.1f} + V3{1.0f, 1.0f, 1.0f} * (0.3f * powf(fmaxf(dot3(n, L), 0.0f), 4.0f))
+                    : V3{0.8f, 0.1f, 0.07f} * lit;
+    } else {
+        bool band = fmodf(p.y, 0.5f) < 0.25f;
+        col = (band ? V3{1.1f, 1.1f, 1.05f} : V3{0.06f, 0.06f, 0.06f}) * lit;
+    }
+    s.rgb[0] = col.x, s.rgb[1] = col.y, s.rgb[2] = col.z;
+    // the depth (reversed-Z, the dispatch's near 0.1 and an infinite far plane) and the motion: the point (the sky's
+    // direction: a point at infinity) seen from the frame before's camera
+    OrbitCam kp = orbit_cam(t - 1.0f);
+    V3 rel = what == 0 ? d : p - kp.c;
+    float z = dot3(rel, kp.f);
+    s.mv[0] = (dot3(rel, kp.r) / (z * kp.tx) + 1.0f) * 0.5f * OW - x, s.mv[1] = (1.0f - dot3(rel, kp.u) / (z * kp.ty)) * 0.5f * OH - y;
+    s.depth = what == 0 ? 0.0f : 0.1f / dot3(p - k.c, k.f);
+    return s;
+}
 // grass: blades (thin slanted segments, nearer) every few pixels in rows, over a sunlit cracked ground; the camera pans
 // by vel output pixels a frame, every depth alike (a turn of the camera)
 static Sample grass(float x, float y, float t) {
@@ -354,6 +482,7 @@ static Sample sceneLit(float x, float y, float t) {
     if (g_glints) return glints(x, y, t);
     if (g_wires) return wires(x, y, t);
     if (g_corner) return corner(x, y, t);
+    if (g_orbit) return orbit(x, y, t);
     if (!g_grass) return tiles(x, y, t);
     if (g_blur <= 0.0f) return grass(x, y, t);
     // (the game's motion blur, before the upscale: the pan averaged over blur x vel output pixels)
@@ -550,6 +679,17 @@ struct Dx12 : Api {
         DXGI_ADAPTER_DESC1 ad;
         best->GetDesc1(&ad);
         snprintf(name, sizeof name, "%ls (D3D12)", ad.Description);
+        // DITTO_D3D12_DEBUG=1: the D3D12 debug layer (2: with GPU-based validation - the resources' states as the
+        // shaders find them)
+        if (int dbg = atoi(getenv("DITTO_D3D12_DEBUG") ? getenv("DITTO_D3D12_DEBUG") : "0")) {
+            ID3D12Debug *d = nullptr;
+            if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&d)))) {
+                d->EnableDebugLayer();
+                ID3D12Debug1 *d1 = nullptr;
+                if (dbg > 1 && SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(&d1)))) d1->SetEnableGPUBasedValidation(TRUE), d1->Release();
+                d->Release();
+            }
+        }
         CHECK(D3D12CreateDevice(best, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g.dev)));
         D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT};
         CHECK(g.dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&g.q)));
@@ -623,6 +763,21 @@ struct Dx12 : Api {
         g.q->ExecuteCommandLists(1, lists);
         g.wait();
         wallMs = qpc_ms() - t0;
+        // (the debug layer's warnings and errors, DITTO_D3D12_DEBUG=1: printed, the first 32)
+        ID3D12InfoQueue *iq = nullptr;
+        static int shown;
+        if (SUCCEEDED(g.dev->QueryInterface(IID_PPV_ARGS(&iq)))) {
+            for (UINT64 i = 0, n = iq->GetNumStoredMessages(); i < n; i++) {
+                SIZE_T len = 0;
+                iq->GetMessage(i, nullptr, &len);
+                std::vector<char> b(len);
+                auto *msg = (D3D12_MESSAGE *)b.data();
+                if (SUCCEEDED(iq->GetMessage(i, msg, &len)) && msg->Severity <= D3D12_MESSAGE_SEVERITY_WARNING && shown++ < 32)
+                    printf("D3D12 debug: %.*s\n", (int)msg->DescriptionByteLength, msg->pDescription);
+            }
+            iq->ClearStoredMessages();
+            iq->Release();
+        }
     }
     double gpu_ms() override {
         UINT64 *ts;
@@ -1057,6 +1212,7 @@ int main(int argc, char **argv) {
     g_corner = !strcmp(opt(argc, argv, "scene", "tiles"), "corner");
     g_wires = !strcmp(opt(argc, argv, "scene", "tiles"), "wires");
     g_fire = !strcmp(opt(argc, argv, "scene", "tiles"), "fire");
+    g_orbit = !strcmp(opt(argc, argv, "scene", "tiles"), "orbit");
     g_flip = atoi(opt(argc, argv, "flip", "3"));
     if (g_flip < 1) g_flip = 1;
     bool ghost = atoi(opt(argc, argv, "ghost", "0")) != 0;
@@ -1072,7 +1228,7 @@ int main(int argc, char **argv) {
     g_spec = atoi(opt(argc, argv, "spec", "0"));
     g_wind = (float)atof(opt(argc, argv, "wind", "0"));
     g_dolly = (float)atof(opt(argc, argv, "dolly", "0"));
-    int fgMode = atoi(opt(argc, argv, "fg", "0"));
+    int fgMode = atoi(opt(argc, argv, "fg", "0")), fgN = atoi(opt(argc, argv, "fgn", "8"));
     float ratio = (float)atof(opt(argc, argv, "ratio", "1.5"));
     RW = (uint32_t)(OW / ratio), RH = (uint32_t)(OH / ratio);
     float r = (float)OW / RW;
@@ -1093,7 +1249,7 @@ int main(int argc, char **argv) {
 
     Api *api = vk ? (Api *)new Vk() : dx11 ? (Api *)new Dx11() : (Api *)new Dx12();
     if (!api->init(atoi(opt(argc, argv, "gpu", "-1")))) return printf("no GPU\n"), 1;
-    printf("adapter: %s; %s, %s scene, %ux%u -> %ux%u%s\n", api->adapter(), dll, g_glints ? "glints" : g_corner ? "corner" : g_grass ? "grass" : "tiles", RW, RH,
+    printf("adapter: %s; %s, %s scene, %ux%u -> %ux%u%s\n", api->adapter(), dll, g_glints ? "glints" : g_corner ? "corner" : g_orbit ? "orbit" : g_grass ? "grass" : "tiles", RW, RH,
            OW, OH, out8 ? ", RGBA8 output" : "");
 
     char p[MAX_PATH];
@@ -1192,7 +1348,9 @@ int main(int argc, char **argv) {
     const uint32_t FLICK_W = OW < 640 ? OW : 640, FLICK_H = OH < 360 ? OH : 360;
     const int FLICK_N = 9;
     std::vector<float> fo(FLICK_W * FLICK_H * 3), fop(fo.size()), fg(fo.size()), fgp(fo.size()), lo(fo.size()), lg(fo.size());
-    std::vector<float> curLin(OW * OH * 3);
+    std::vector<float> curLin(OW * OH * 3), lastLin(fgMode == 3 ? OW * OH * 3 : 0);
+    double edgeSum = 0;
+    int edgeN = 0;
     // (psnr=0, the GPU time alone: the first 16 frames rendered once and replayed - the CPU's render between upscales
     // left the GPU idle long enough to drop its clocks, and the time measured was its power saving)
     const int kCached = 16;
@@ -1269,11 +1427,13 @@ int main(int argc, char **argv) {
         float tr = fgMode ? (float)t - 0.5f : (float)t;  // (the scene's time what is measured stands for)
         // (with stop=: also the frames 1, 2, 4, 8 ... after the pan stopped)
         int ts = t - g_stop;
-        bool psnrFrame = measure && (t == frames - 1 || t == frames / 2 || (g_stop > 0 && ts > 0 && (ts & (ts - 1)) == 0) || (fgMode && t >= frames - 8));
+        bool psnrFrame = measure && (fgMode ? t >= frames - fgN && t > 0
+                                            : t == frames - 1 || t == frames / 2 || (g_stop > 0 && ts > 0 && (ts & (ts - 1)) == 0));
+        bool lastFrame = measure && fgMode == 3 && t == frames - fgN - 1;  // (fg=3: the frame before the first measured)
         bool shimFrame = shimmer && t >= frames - 16 - lag;
         bool flickFrame = measure && flick && t >= frames - FLICK_N;
         bool ghostFrame = measure && ghost && t >= frames - GHOST_N && t >= GHOST_BACK;
-        bool grab = psnrFrame || shimFrame || flickFrame || ghostFrame;
+        bool grab = psnrFrame || shimFrame || flickFrame || ghostFrame || lastFrame;
         api->end(fgMode == 1 ? fgOut : out, grab);
         if (t >= 8) upMs += api->wallMs, gpuMs.push_back(api->gpu_ms());
         if (api->lost()) return 1;
@@ -1294,6 +1454,11 @@ int main(int argc, char **argv) {
                 }
         }
         api->unmap();
+        if (fgMode == 3) {  // (the blend: this frame and the one before, half each)
+            std::swap(curLin, lastLin);
+            if (lastFrame) continue;
+            for (size_t i = 0; i < curLin.size(); i++) curLin[i] = 0.5f * (curLin[i] + lastLin[i]), cur[i] = perceptual(curLin[i]);
+        }
         // the shimmer: this frame against the one lag frames back, shifted by the pan (away from the borders)
         if (shimFrame && t >= frames - 16) {
             const std::vector<float> &prev = ring[t % lag];
@@ -1375,6 +1540,7 @@ int main(int argc, char **argv) {
         const std::vector<float> &o = cur;
         // the comparison: the output against the scene supersampled 4x4 at output size
         std::vector<uint8_t> img(OW * OH * 3), gt(OW * OH * 3);
+        std::vector<float> refP(OW * OH * 3);
         double se = 0;
         for (uint32_t y = 0; y < OH; y++)
             for (uint32_t x = 0; x < OW; x++) {
@@ -1387,6 +1553,7 @@ int main(int argc, char **argv) {
                 for (int c = 0; c < 3; c++) {
                     size_t i = ((size_t)y * OW + x) * 3 + c;
                     float e = perceptual(ref[c]);
+                    refP[i] = e;
                     se += (double)(o[i] - e) * (o[i] - e);
                     img[i] = (uint8_t)(fminf(o[i], 1.0f) * 255 + 0.5f);
                     gt[i] = (uint8_t)(fminf(e, 1.0f) * 255 + 0.5f);
@@ -1394,7 +1561,49 @@ int main(int argc, char **argv) {
             }
         double mse = se / (OW * OH * 3.0), psnr = 10 * log10(1.0 / (mse > 1e-12 ? mse : 1e-12));
         psnrSum += psnr, psnrN++;
-        printf("frame %d: PSNR %.2f dB\n", t, psnr);
+        // fg=: the contours - the pixels within 6 of a jump of more than 1 pixel in the scene's motion at this frame
+        double edgePsnr = 0;
+        if (fgMode) {
+            std::vector<float> mx(OW * OH), my(OW * OH);
+            for (uint32_t y = 0; y < OH; y++)
+                for (uint32_t x = 0; x < OW; x++) {
+                    Sample s = scene(x + 0.5f, y + 0.5f, (float)t);
+                    mx[(size_t)y * OW + x] = s.mv[0], my[(size_t)y * OW + x] = s.mv[1];
+                }
+            std::vector<uint8_t> jump(OW * OH, 0), row(OW * OH, 0), band(OW * OH, 0);
+            for (uint32_t y = 0; y < OH; y++)
+                for (uint32_t x = 0; x < OW; x++) {
+                    size_t i = (size_t)y * OW + x;
+                    for (size_t j : {x + 1 < OW ? i + 1 : i, y + 1 < OH ? i + OW : i}) {
+                        float dx = mx[i] - mx[j], dy = my[i] - my[j];
+                        if (dx * dx + dy * dy > 1.0f) jump[i] = jump[j] = 1;
+                    }
+                }
+            const int R = 6;
+            for (uint32_t y = 0; y < OH; y++)
+                for (uint32_t x = 0; x < OW; x++)
+                    for (int k = -R; k <= R && !row[(size_t)y * OW + x]; k++)
+                        if ((int)x + k >= 0 && (int)x + k < (int)OW) row[(size_t)y * OW + x] = jump[(size_t)y * OW + x + k];
+            for (uint32_t y = 0; y < OH; y++)
+                for (uint32_t x = 0; x < OW; x++)
+                    for (int k = -R; k <= R && !band[(size_t)y * OW + x]; k++)
+                        if ((int)y + k >= 0 && (int)y + k < (int)OH) band[(size_t)y * OW + x] = row[(size_t)(y + k) * OW + x];
+            double es = 0;
+            size_t en = 0;
+            for (size_t i = 0; i < band.size(); i++)
+                if (band[i])
+                    for (int c = 0; c < 3; c++, en++) {
+                        double e = (double)refP[i * 3 + c] - o[i * 3 + c];
+                        es += e * e;
+                    }
+            if (en) {
+                double m2 = es / en;
+                edgePsnr = 10 * log10(1.0 / (m2 > 1e-12 ? m2 : 1e-12));
+                edgeSum += edgePsnr, edgeN++;
+            }
+        }
+        if (fgMode) printf("frame %d: PSNR %.2f dB, contours %.2f dB\n", t, psnr, edgePsnr);
+        else printf("frame %d: PSNR %.2f dB\n", t, psnr);
         char f[MAX_PATH];
         snprintf(f, sizeof f, "%s_f%03d.png", prefix, t);
         stbi_write_png(f, OW, OH, 3, img.data(), OW * 3);
@@ -1405,6 +1614,7 @@ int main(int argc, char **argv) {
     std::sort(gpuMs.begin(), gpuMs.end());
     double gmed = gpuMs.empty() ? 0.0 : gpuMs[gpuMs.size() / 2];
     if (psnrN) printf("mean PSNR %.2f dB, ", psnrSum / psnrN);
+    if (edgeN) printf("contours %.2f dB, ", edgeSum / edgeN);
     if (shimN) printf("shimmer %.2f, ", 1000.0 * shimSum / shimN);
     if (flickN) printf("flicker %.2f, ", 1000.0 * flickSum / flickN);
     if (ghostPx) printf("ghost %.2f, ", 1000.0 * ghostSum / (ghostPx * 3.0));

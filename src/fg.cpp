@@ -1,5 +1,5 @@
-// DittoSR's frame generation on D3D12 (fg.h): the field pass with the FG prepare, the dilation and the warp with the FG
-// dispatch. Its own root signature (16 root constants: shaders/fg_common.hlsli; a table of 5 SRVs and a UAV) and
+// DittoSR's frame generation on D3D12 (fg.h): the field pass with the FG prepare, the splat and the warp with the FG
+// dispatch. Its own root signature (16 root constants: shaders/fg_common.hlsli; a table of 7 SRVs and 2 UAVs) and
 // descriptor ring, as dittosr.cpp's.
 #include "fg.h"
 
@@ -8,14 +8,15 @@
 
 #include "dittosr.h"
 
-#include "cs_fg_dilate.h"
 #include "cs_fg_field.h"
+#include "cs_fg_splat.h"
+#include "cs_fg_splat_motion.h"
 #include "cs_fg_warp.h"
 
 namespace {
 
-constexpr UINT kSrvs = 5, kTable = kSrvs + 1;
-constexpr UINT kTablesPerFrame = 8, kFramesInRing = 64;
+constexpr UINT kSrvs = 7, kUavs = 2, kTable = kSrvs + kUavs;
+constexpr UINT kTablesPerFrame = 16, kFramesInRing = 64;
 
 struct FgConstants {  // (shaders/fg_common.hlsli's cbuffer C, in order)
     float size[2], sizeRcp[2], mvToUv[2], mvRes[2], jitCancel[2];
@@ -59,7 +60,7 @@ DittoFG::DittoFG(ID3D12Device *device, uint32_t flags, uint32_t displayW, uint32
     dev_->AddRef();
     D3D12_DESCRIPTOR_RANGE ranges[2] = {};
     ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, ranges[0].NumDescriptors = kSrvs;
-    ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV, ranges[1].NumDescriptors = 1;
+    ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV, ranges[1].NumDescriptors = kUavs;
     ranges[1].OffsetInDescriptorsFromTableStart = kSrvs;
     D3D12_ROOT_PARAMETER params[2] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -81,9 +82,9 @@ DittoFG::DittoFG(ID3D12Device *device, uint32_t flags, uint32_t displayW, uint32
     HRESULT hr = dev_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rootSig_));
     blob->Release();
     if (FAILED(hr)) { ditto_log("frame generation: CreateRootSignature 0x%08x\n", (unsigned)hr); return; }
-    struct { const BYTE *code; size_t size; ID3D12PipelineState **pso; } cs[3] = {
-        {g_cs_fg_field, sizeof g_cs_fg_field, &psoField_}, {g_cs_fg_dilate, sizeof g_cs_fg_dilate, &psoDilate_},
-        {g_cs_fg_warp, sizeof g_cs_fg_warp, &psoWarp_}};
+    struct { const BYTE *code; size_t size; ID3D12PipelineState **pso; } cs[4] = {
+        {g_cs_fg_field, sizeof g_cs_fg_field, &psoField_}, {g_cs_fg_splat, sizeof g_cs_fg_splat, &psoSplat_},
+        {g_cs_fg_splat_motion, sizeof g_cs_fg_splat_motion, &psoSplatMotion_}, {g_cs_fg_warp, sizeof g_cs_fg_warp, &psoWarp_}};
     for (auto &c : cs) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
         pd.pRootSignature = rootSig_, pd.CS.pShaderBytecode = c.code, pd.CS.BytecodeLength = c.size;
@@ -95,13 +96,17 @@ DittoFG::DittoFG(ID3D12Device *device, uint32_t flags, uint32_t displayW, uint32
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, hd.NumDescriptors = heapSize_, hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(hr = dev_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap_))))
         { ditto_log("frame generation: CreateDescriptorHeap 0x%08x\n", (unsigned)hr); return; }
+    hd.NumDescriptors = 1, hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    if (FAILED(hr = dev_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&clearHeap_))))
+        { ditto_log("frame generation: CreateDescriptorHeap 0x%08x\n", (unsigned)hr); return; }
     descInc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     ok_ = true;
 }
 
 DittoFG::~DittoFG() {
-    for (Tex *t : {&field_[0], &field_[1], &field_[2], &dil_, &prev_}) drop(*t);
-    for (IUnknown *u : {(IUnknown *)psoField_, (IUnknown *)psoDilate_, (IUnknown *)psoWarp_, (IUnknown *)rootSig_, (IUnknown *)heap_})
+    for (Tex *t : {&field_[0], &field_[1], &field_[2], &around_[0], &around_[1], &around_[2], &splat_, &mid_, &prev_}) drop(*t);
+    for (IUnknown *u : {(IUnknown *)psoField_, (IUnknown *)psoSplat_, (IUnknown *)psoSplatMotion_, (IUnknown *)psoWarp_,
+                        (IUnknown *)rootSig_, (IUnknown *)heap_, (IUnknown *)clearHeap_})
         if (u) u->Release();
     dev_->Release();
 }
@@ -136,7 +141,8 @@ void DittoFG::transition(ID3D12GraphicsCommandList *cl, Tex &t, D3D12_RESOURCE_S
     t.state = to;
 }
 
-D3D12_GPU_DESCRIPTOR_HANDLE DittoFG::table(ID3D12Resource *const *srv, const DXGI_FORMAT *srvFmt, int nSrv, ID3D12Resource *uav, DXGI_FORMAT uavFmt) {
+D3D12_GPU_DESCRIPTOR_HANDLE DittoFG::table(ID3D12Resource *const *srv, const DXGI_FORMAT *srvFmt, int nSrv, ID3D12Resource *const *uav,
+                                           const DXGI_FORMAT *uavFmt, int nUav) {
     if (heapNext_ + kTable > heapSize_) heapNext_ = 0;
     UINT base = heapNext_;
     heapNext_ += kTable;
@@ -154,10 +160,12 @@ D3D12_GPU_DESCRIPTOR_HANDLE DittoFG::table(ID3D12Resource *const *srv, const DXG
             sd.Texture2D.MipLevels = 1;
             dev_->CreateShaderResourceView(r, &sd, h);
         } else {
+            int u = (int)(i - kSrvs);
+            ID3D12Resource *r = u < nUav ? uav[u] : nullptr;
             D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
-            ud.Format = uav ? uavFmt : DXGI_FORMAT_R8G8B8A8_UNORM;
+            ud.Format = r ? uavFmt[u] : DXGI_FORMAT_R8G8B8A8_UNORM;
             ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-            dev_->CreateUnorderedAccessView(uav, nullptr, &ud, h);
+            dev_->CreateUnorderedAccessView(r, nullptr, &ud, h);
         }
     }
     return gpu;
@@ -169,15 +177,22 @@ void DittoFG::prepare(const ffxDispatchDescFrameGenerationPrepare *d) {
     uint32_t rw = d->renderSize.width, rh = d->renderSize.height;
     if (!ok_ || !cl || !depth || !mv || !rw || !rh) return;
     if (field_[0].w != rw || field_[0].h != rh) {  // (a new render size: new fields, none valid)
-        for (Tex *t : {&field_[0], &field_[1], &field_[2], &dil_}) drop(*t);
+        Tex *all[8] = {&field_[0], &field_[1], &field_[2], &around_[0], &around_[1], &around_[2], &splat_, &mid_};
+        for (Tex *t : all) drop(*t);
         bool made = true;
-        for (Tex *t : {&field_[0], &field_[1], &field_[2], &dil_}) made = made && makeTex(*t, rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
+        for (Tex *t : all) made = made && makeTex(*t, rw, rh, t == &splat_ ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16G16B16A16_FLOAT, true);
         for (uint64_t &id : fieldId_) id = ~0ull;
-        if (!made) return;
+        if (!made) {
+            for (Tex *t : all) drop(*t);
+            return;
+        }
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};  // (the splat's, for its clear)
+        ud.Format = DXGI_FORMAT_R32_UINT, ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        dev_->CreateUnorderedAccessView(splat_.res, nullptr, &ud, clearHeap_->GetCPUDescriptorHandleForHeapStart());
         ditto_log("frame generation: fields %ux%u\n", rw, rh);
     }
     int slot = (int)(d->frameID % 3);
-    Tex &f = field_[slot];
+    Tex &f = field_[slot], &a = around_[slot];
     FgConstants k = {};
     k.size[0] = (float)rw, k.size[1] = (float)rh, k.sizeRcp[0] = 1.0f / rw, k.sizeRcp[1] = 1.0f / rh;
     bool displayMv = (flags_ & FFX_FRAMEGENERATION_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) != 0;
@@ -189,20 +204,21 @@ void DittoFG::prepare(const ffxDispatchDescFrameGenerationPrepare *d) {
     k.nearZ = d->cameraNear > 0.0f ? d->cameraNear : 0.1f, k.farZ = d->cameraFar > k.nearZ ? d->cameraFar : 1e6f;
     k.depthInv = (flags_ & FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED) ? 1.0f : 0.0f;
     k.depthInf = (flags_ & FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE) || d->cameraFar <= 0.0f ? 1.0f : 0.0f;
-    const D3D12_RESOURCE_STATES SR = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const D3D12_RESOURCE_STATES SR = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, UA = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     GameRes gd = {depth, ditto_d3d_state(d->depth.state), {}}, gm = {mv, ditto_d3d_state(d->motionVectors.state), {}};
     game_to(cl, gd, SR), game_to(cl, gm, SR);
-    transition(cl, f, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    transition(cl, f, UA), transition(cl, a, UA);
     ID3D12DescriptorHeap *heaps[1] = {heap_};
     cl->SetDescriptorHeaps(1, heaps);
     cl->SetComputeRootSignature(rootSig_);
     cl->SetPipelineState(psoField_);
     cl->SetComputeRoot32BitConstants(0, sizeof k / 4, &k, 0);
-    ID3D12Resource *s[2] = {depth, mv};
+    ID3D12Resource *s[2] = {depth, mv}, *u[2] = {f.res, a.res};
     DXGI_FORMAT sf[2] = {ditto_view_format(depth->GetDesc().Format, false), ditto_view_format(mv->GetDesc().Format, false)};
-    cl->SetComputeRootDescriptorTable(1, table(s, sf, 2, f.res, f.fmt));
+    DXGI_FORMAT uf[2] = {f.fmt, a.fmt};
+    cl->SetComputeRootDescriptorTable(1, table(s, sf, 2, u, uf, 2));
     cl->Dispatch((rw + 7) / 8, (rh + 7) / 8, 1);
-    transition(cl, f, SR);
+    transition(cl, f, SR), transition(cl, a, SR);
     game_back(cl, gm), game_back(cl, gd);
     fieldId_[slot] = d->frameID;
 }
@@ -222,45 +238,61 @@ ffxReturnCode_t DittoFG::generate(const ffxDispatchDescFrameGeneration *d) {
         ditto_log("frame generation: images %llux%u, format %d\n", (unsigned long long)pd.Width, pd.Height, (int)pd.Format);
     }
     int slot = (int)(d->frameID % 3), ps = (int)((d->frameID + 2) % 3);
-    bool warp = !d->reset && fieldId_[slot] == d->frameID && prevId_ + 1 == d->frameID && dil_.res;
+    bool warp = !d->reset && fieldId_[slot] == d->frameID && prevId_ + 1 == d->frameID && splat_.res;
     bool hasPrevField = warp && fieldId_[ps] + 1 == d->frameID;
-    const D3D12_RESOURCE_STATES SR = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const D3D12_RESOURCE_STATES SR = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, UA = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     GameRes gp = {present, ditto_d3d_state(d->presentColor.state), {}};
     if (warp) {
-        Tex &fn = field_[slot];
+        Tex &fn = field_[slot], &an = around_[slot];
+        Tex &fp = hasPrevField ? field_[ps] : fn, &ap = hasPrevField ? around_[ps] : an;
         ID3D12DescriptorHeap *heaps[1] = {heap_};
         cl->SetDescriptorHeaps(1, heaps);
         cl->SetComputeRootSignature(rootSig_);
-        // the dilation (render size)
-        FgConstants k = {};
-        k.size[0] = (float)fn.w, k.size[1] = (float)fn.h, k.sizeRcp[0] = 1.0f / fn.w, k.sizeRcp[1] = 1.0f / fn.h;
-        transition(cl, dil_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        cl->SetPipelineState(psoDilate_);
-        cl->SetComputeRoot32BitConstants(0, sizeof k / 4, &k, 0);
-        {
-            ID3D12Resource *s[1] = {fn.res};
-            DXGI_FORMAT sf[1] = {fn.fmt};
-            cl->SetComputeRootDescriptorTable(1, table(s, sf, 1, dil_.res, dil_.fmt));
-        }
-        cl->Dispatch((fn.w + 7) / 8, (fn.h + 7) / 8, 1);
-        transition(cl, dil_, SR);
         transition(cl, prev_, SR);
         game_to(cl, gp, SR);
-        // the in-between images (output size), at 1 / (n + 1), 2 / (n + 1) ...
+        transition(cl, splat_, UA);
         DXGI_FORMAT cf = ditto_view_format(pd.Format, true);  // (raw - an sRGB image's encoded values, written as read)
-        cl->SetPipelineState(psoWarp_);
+        // the in-between images, at 1 / (n + 1), 2 / (n + 1) ...: each the splat (render size) and the warp (output size)
         for (uint32_t i = 0; i < n; i++) {
+            float t = (float)(i + 1) / (float)(n + 1);
+            FgConstants k = {};
+            k.size[0] = (float)fn.w, k.size[1] = (float)fn.h, k.sizeRcp[0] = 1.0f / fn.w, k.sizeRcp[1] = 1.0f / fn.h, k.t = t;
+            {
+                ID3D12Resource *s[1] = {fn.res}, *u[1] = {splat_.res};
+                DXGI_FORMAT sf[1] = {fn.fmt}, uf[1] = {splat_.fmt};
+                D3D12_GPU_DESCRIPTOR_HANDLE g = table(s, sf, 1, u, uf, 1), gu = g;
+                gu.ptr += (UINT64)kSrvs * descInc_;
+                const UINT zero[4] = {0, 0, 0, 0};
+                uav_barrier(cl, splat_.res);  // (the last image's warp done reading it)
+                cl->ClearUnorderedAccessViewUint(gu, clearHeap_->GetCPUDescriptorHandleForHeapStart(), splat_.res, zero, 0, nullptr);
+                uav_barrier(cl, splat_.res);
+                cl->SetPipelineState(psoSplat_);
+                cl->SetComputeRoot32BitConstants(0, sizeof k / 4, &k, 0);
+                cl->SetComputeRootDescriptorTable(1, g);
+                cl->Dispatch((fn.w + 7) / 8, (fn.h + 7) / 8, 1);
+                uav_barrier(cl, splat_.res);
+            }
+            {
+                transition(cl, mid_, UA);
+                ID3D12Resource *s[1] = {fn.res}, *u[2] = {mid_.res, splat_.res};
+                DXGI_FORMAT sf[1] = {fn.fmt}, uf[2] = {mid_.fmt, splat_.fmt};
+                cl->SetPipelineState(psoSplatMotion_);
+                cl->SetComputeRootDescriptorTable(1, table(s, sf, 1, u, uf, 2));
+                cl->Dispatch((fn.w + 7) / 8, (fn.h + 7) / 8, 1);
+                transition(cl, mid_, SR);
+            }
             auto *out = (ID3D12Resource *)d->outputs[i].resource;
             D3D12_RESOURCE_DESC od = out->GetDesc();
             GameRes go = {out, ditto_d3d_state(d->outputs[i].state), {}};
-            game_to(cl, go, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            game_to(cl, go, UA);
             k = FgConstants();
             k.size[0] = (float)od.Width, k.size[1] = (float)od.Height, k.sizeRcp[0] = 1.0f / od.Width, k.sizeRcp[1] = 1.0f / od.Height;
-            k.t = (float)(i + 1) / (float)(n + 1), k.hasPrev = hasPrevField ? 1.0f : 0.0f;
+            k.t = t, k.hasPrev = hasPrevField ? 1.0f : 0.0f;
+            cl->SetPipelineState(psoWarp_);
             cl->SetComputeRoot32BitConstants(0, sizeof k / 4, &k, 0);
-            ID3D12Resource *s[5] = {prev_.res, present, fn.res, dil_.res, hasPrevField ? field_[ps].res : fn.res};
-            DXGI_FORMAT sf[5] = {cf, cf, fn.fmt, dil_.fmt, fn.fmt};
-            cl->SetComputeRootDescriptorTable(1, table(s, sf, 5, out, ditto_view_format(od.Format, true)));
+            ID3D12Resource *s[7] = {prev_.res, present, fn.res, an.res, fp.res, ap.res, mid_.res}, *u[2] = {out, splat_.res};
+            DXGI_FORMAT sf[7] = {cf, cf, fn.fmt, an.fmt, fp.fmt, ap.fmt, mid_.fmt}, uf[2] = {ditto_view_format(od.Format, true), splat_.fmt};
+            cl->SetComputeRootDescriptorTable(1, table(s, sf, 7, u, uf, 2));
             cl->Dispatch(((uint32_t)od.Width + 7) / 8, (od.Height + 7) / 8, 1);
             uav_barrier(cl, out);
             game_back(cl, go);
