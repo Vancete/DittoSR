@@ -2,6 +2,7 @@
 // dispatch. Its own root signature (16 root constants: shaders/fg_common.hlsli; a table of 7 SRVs and 2 UAVs) and
 // descriptor ring, as dittosr.cpp's.
 #include "fg.h"
+#include "fg_planes.h"
 
 #include <initializer_list>
 #include <string.h>
@@ -201,7 +202,9 @@ void DittoFG::prepare(const ffxDispatchDescFrameGenerationPrepare *d) {
     if (flags_ & FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION)
         k.jitCancel[0] = (prevJit_[0] - d->jitterOffset.x) / rw, k.jitCancel[1] = (prevJit_[1] - d->jitterOffset.y) / rh;
     prevJit_[0] = d->jitterOffset.x, prevJit_[1] = d->jitterOffset.y;
-    k.nearZ = d->cameraNear > 0.0f ? d->cameraNear : 0.1f, k.farZ = d->cameraFar > k.nearZ ? d->cameraFar : 1e6f;
+    const auto planes = fg_planes(d->cameraNear, d->cameraFar, flags_ & FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED);
+    k.nearZ = planes.nearZ;
+    k.farZ = planes.farZ;
     k.depthInv = (flags_ & FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED) ? 1.0f : 0.0f;
     k.depthInf = (flags_ & FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE) || d->cameraFar <= 0.0f ? 1.0f : 0.0f;
     const D3D12_RESOURCE_STATES SR = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, UA = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
